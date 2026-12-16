@@ -1,3 +1,4 @@
+use chrono::{NaiveDate, TimeZone, Utc};
 use serde::Serialize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -437,6 +438,191 @@ pub fn parse_document(content: &str) -> PlanDocument {
         updated,
         sections,
     }
+}
+
+/// Filter date sections on or after `since_date` (`YYYY-MM-DD`), optionally matching a project.
+pub fn filter_log_sections(
+    content: &str,
+    since_date: &str,
+    project_filter: Option<&str>,
+) -> Vec<PlanSection> {
+    let doc = parse_document(content);
+    let filter_trimmed = project_filter.map(str::trim).filter(|s| !s.is_empty());
+
+    let mut out = Vec::new();
+    for section in doc.sections {
+        if !section.date.is_empty() && section.date.as_str() < since_date {
+            continue;
+        }
+        let entries: Vec<PlanEntry> = match filter_trimmed {
+            Some(proj) => section
+                .entries
+                .into_iter()
+                .filter(|e| {
+                    e.project
+                        .as_deref()
+                        .or(doc.project.as_deref())
+                        .is_some_and(|p| p.eq_ignore_ascii_case(proj))
+                })
+                .collect(),
+            None => section.entries,
+        };
+        if !entries.is_empty() {
+            out.push(PlanSection {
+                date: section.date,
+                entries,
+            });
+        }
+    }
+    out
+}
+
+/// Format filtered `PlanSection`s back into clean plain text (preserving `# <Project>` headings).
+pub fn render_log_text(sections: &[PlanSection]) -> String {
+    let mut out = String::new();
+    for (idx, section) in sections.iter().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        if !section.date.is_empty() {
+            out.push_str(&format!("[{}]\n", section.date));
+        }
+        let mut last_proj: Option<&str> = None;
+        for entry in &section.entries {
+            if let Some(proj) = entry.project.as_deref() {
+                if last_proj != Some(proj) {
+                    if last_proj.is_some() {
+                        out.push('\n');
+                    }
+                    out.push_str(&format!("# {}\n", proj));
+                    last_proj = Some(proj);
+                }
+            }
+            out.push_str(&format!("{}{}\n", entry.kind.prefix(), entry.text));
+        }
+    }
+    out
+}
+
+/// Generate a valid RSS 2.0 XML feed from `plan.txt` date sections (newest-first).
+pub fn render_rss_feed(
+    content: &str,
+    link: &str,
+    title_override: Option<&str>,
+    limit: usize,
+) -> String {
+    let doc = parse_document(content);
+    let default_title = match (&doc.name, &doc.login) {
+        (Some(name), _) => format!("{} — .plan", name),
+        (None, Some(login)) => format!("{} — .plan", login),
+        (None, None) => "dotplan".to_string(),
+    };
+    let title = title_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&default_title);
+
+    let description = match &doc.project {
+        Some(proj) => format!("Active project: {}", proj),
+        None => "Plain-text engineering .plan log".to_string(),
+    };
+    let guid_prefix = doc.login.as_deref().unwrap_or("plan");
+    let clean_link = link.trim().trim_end_matches('#');
+
+    let mut xml = String::new();
+    xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    xml.push_str("<rss version=\"2.0\">\n");
+    xml.push_str("  <channel>\n");
+    xml.push_str(&format!("    <title>{}</title>\n", escape_xml(title)));
+    xml.push_str(&format!("    <link>{}</link>\n", escape_xml(clean_link)));
+    xml.push_str(&format!(
+        "    <description>{}</description>\n",
+        escape_xml(&description)
+    ));
+    xml.push_str(&format!(
+        "    <generator>dotplan {}</generator>\n",
+        env!("CARGO_PKG_VERSION")
+    ));
+
+    if let Some(updated) = doc.updated.as_deref().and_then(iso_to_rfc2822) {
+        xml.push_str(&format!(
+            "    <lastBuildDate>{}</lastBuildDate>\n",
+            escape_xml(&updated)
+        ));
+    }
+
+    for section in doc.sections.into_iter().take(limit.max(1)) {
+        if section.entries.is_empty() {
+            continue;
+        }
+        let date_label = if section.date.is_empty() {
+            "undated"
+        } else {
+            &section.date
+        };
+        let item_title = format!("[{}]", date_label);
+        let item_link = format!("{}#{}", clean_link, date_label);
+        let guid = format!("dotplan-{}-{}", guid_prefix, date_label);
+
+        let mut body = String::new();
+        let mut last_proj: Option<&str> = None;
+        for entry in &section.entries {
+            if let Some(proj) = entry.project.as_deref() {
+                if last_proj != Some(proj) {
+                    if last_proj.is_some() {
+                        body.push('\n');
+                    }
+                    body.push_str(&format!("# {}\n", proj));
+                    last_proj = Some(proj);
+                }
+            }
+            body.push_str(&format!("{}{}\n", entry.kind.prefix(), entry.text));
+        }
+
+        xml.push_str("    <item>\n");
+        xml.push_str(&format!("      <title>{}</title>\n", escape_xml(&item_title)));
+        xml.push_str(&format!("      <link>{}</link>\n", escape_xml(&item_link)));
+        xml.push_str(&format!(
+            "      <guid isPermaLink=\"false\">{}</guid>\n",
+            escape_xml(&guid)
+        ));
+        if let Some(pub_date) = iso_to_rfc2822(date_label) {
+            xml.push_str(&format!(
+                "      <pubDate>{}</pubDate>\n",
+                escape_xml(&pub_date)
+            ));
+        }
+        xml.push_str(&format!(
+            "      <description>{}</description>\n",
+            escape_xml(body.trim_end())
+        ));
+        xml.push_str("    </item>\n");
+    }
+
+    xml.push_str("  </channel>\n");
+    xml.push_str("</rss>\n");
+    xml
+}
+
+fn iso_to_rfc2822(iso: &str) -> Option<String> {
+    let date = NaiveDate::parse_from_str(iso, "%Y-%m-%d").ok()?;
+    let dt = date.and_hms_opt(0, 0, 0)?;
+    Some(Utc.from_utc_datetime(&dt).to_rfc2822())
+}
+
+fn escape_xml(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 /// Scan `plan.txt` for existing open `- ` items (ordered as they appear in the file, newest-first).
@@ -1103,6 +1289,57 @@ Plan:
         assert_eq!(doc.sections[0].entries.len(), 3);
         assert_eq!(doc.sections[0].entries[0].kind, EntryKind::Done);
         assert_eq!(doc.sections[0].entries[1].kind, EntryKind::Todo);
+    }
+
+    #[test]
+    fn filters_log_by_date_and_project() {
+        let multi = "\
+Login: alice                           Name: Alice (Lab)
+Project: dotplan
+Updated: 2026-12-16
+
+Plan:
+[2026-12-16]
+# dotplan
+* Shipped v0.3.0.
+
+# Rover
+- Test servo torque.
+
+[2026-12-10]
+* Older entry.
+";
+        let recent = filter_log_sections(multi, "2026-12-14", None);
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].date, "2026-12-16");
+        assert_eq!(recent[0].entries.len(), 2);
+
+        let only_rover = filter_log_sections(multi, "2026-12-01", Some("rover"));
+        assert_eq!(only_rover.len(), 1);
+        assert_eq!(only_rover[0].entries.len(), 1);
+        assert_eq!(only_rover[0].entries[0].text, "Test servo torque.");
+        assert!(render_log_text(&only_rover).contains("# Rover\n- Test servo torque.\n"));
+    }
+
+    #[test]
+    fn renders_valid_rss_feed_with_xml_escaping() {
+        let plan = "\
+Login: alice                           Name: Alice & Co
+Project: Hardware <v1>
+Updated: 2026-12-16
+
+Plan:
+[2026-12-16]
+* Verified I2C & SPI buses.
+- Check <5V rail.
+";
+        let rss = render_rss_feed(plan, "https://example.com/plan.txt", None, 10);
+        assert!(rss.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<rss version=\"2.0\">"));
+        assert!(rss.contains("<title>Alice &amp; Co — .plan</title>"));
+        assert!(rss.contains("<description>Active project: Hardware &lt;v1&gt;</description>"));
+        assert!(rss.contains("<pubDate>Wed, 16 Dec 2026 00:00:00 +0000</pubDate>"));
+        assert!(rss.contains("* Verified I2C &amp; SPI buses."));
+        assert!(rss.contains("- Check &lt;5V rail."));
     }
 
     #[test]

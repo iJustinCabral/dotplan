@@ -4,14 +4,14 @@ mod plan;
 mod server;
 
 use anyhow::{anyhow, Context, Result};
-use chrono::Local;
+use chrono::{Duration as ChronoDuration, Local};
 use clap::{Args, Parser, Subcommand};
 use config::{absolutize, default_config_path, expand_tilde, Config, DEFAULT_COMMIT_PREFIX};
 use dialoguer::{Input, Select};
 use plan::{
-    active_project, add_entry_for_project, list_projects, parse_document, parse_open_todos,
-    rename_project, resolve_or_add_fix, resolve_todo_at_line, scaffold_plan, update_project,
-    EntryKind,
+    active_project, add_entry_for_project, filter_log_sections, list_projects, parse_document,
+    parse_open_todos, rename_project, render_log_text, render_rss_feed, resolve_or_add_fix,
+    resolve_todo_at_line, scaffold_plan, update_project, EntryKind,
 };
 use serde::Serialize;
 use std::fs;
@@ -61,6 +61,12 @@ enum Commands {
 
     /// Print a compact summary of the active project, last update, and open `- ` items
     Status(StatusArgs),
+
+    /// Filter recent date blocks (useful for weekly standups and changelogs)
+    Log(LogArgs),
+
+    /// Export plan.txt date sections as an RSS 2.0 XML feed
+    Rss(RssArgs),
 
     /// Print plan.txt verbatim (or structured JSON with --json)
     Show(ShowArgs),
@@ -157,6 +163,40 @@ struct StatusArgs {
 }
 
 #[derive(Debug, Args)]
+struct LogArgs {
+    /// Include entries from the last N days (inclusive of today)
+    #[arg(long, short = 'd', default_value_t = 7)]
+    days: u32,
+
+    /// Optional project filter
+    #[arg(long, short = 'P')]
+    project: Option<String>,
+
+    /// Output filtered sections as JSON
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct RssArgs {
+    /// Public URL for the feed channel (e.g. https://example.com/plan.txt)
+    #[arg(long)]
+    link: String,
+
+    /// Optional feed title (defaults to "<Name> — .plan")
+    #[arg(long)]
+    title: Option<String>,
+
+    /// Maximum number of recent date sections to include
+    #[arg(long, default_value_t = 20)]
+    limit: usize,
+
+    /// Optional output file path (prints XML to stdout if omitted)
+    #[arg(long, short = 'o')]
+    output: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
 struct ShowArgs {
     /// Output structured JSON instead of raw plan.txt
     #[arg(long)]
@@ -210,6 +250,8 @@ fn run() -> Result<()> {
                 Commands::Project(args) => cmd_project(&config_path, plan_override, args),
                 Commands::Edit => cmd_edit(&config_path, plan_override),
                 Commands::Status(args) => cmd_status(&config_path, plan_override, args),
+                Commands::Log(args) => cmd_log(&config_path, plan_override, args),
+                Commands::Rss(args) => cmd_rss(&config_path, plan_override, args),
                 Commands::Show(args) => cmd_show(&config_path, plan_override, args),
                 Commands::Push(args) => {
                     cmd_push(&config_path, plan_override, args.message.as_deref())
@@ -834,6 +876,63 @@ fn cmd_status(
             (None, Some(proj)) => println!("  [{}] {}", proj, item.text),
             (None, None) => println!("  {}", item.text),
         }
+    }
+
+    Ok(())
+}
+
+fn cmd_log(
+    config_path: &Path,
+    plan_override: Option<PathBuf>,
+    args: LogArgs,
+) -> Result<()> {
+    let cfg = load_effective_config(config_path, plan_override)?;
+    let content = read_plan(&cfg.plan_path)?;
+
+    let days_back = i64::from(args.days.max(1) - 1);
+    let since_date = (Local::now().date_naive() - ChronoDuration::days(days_back))
+        .format("%Y-%m-%d")
+        .to_string();
+
+    let sections = filter_log_sections(&content, &since_date, args.project.as_deref());
+
+    if args.json {
+        let json = serde_json::to_string_pretty(&sections)
+            .context("failed to serialize log sections to JSON")?;
+        println!("{json}");
+    } else if sections.is_empty() {
+        println!("(no entries since {})", since_date);
+    } else {
+        let rendered = render_log_text(&sections);
+        print!("{rendered}");
+    }
+
+    Ok(())
+}
+
+fn cmd_rss(
+    config_path: &Path,
+    plan_override: Option<PathBuf>,
+    args: RssArgs,
+) -> Result<()> {
+    let cfg = load_effective_config(config_path, plan_override)?;
+    let content = read_plan(&cfg.plan_path)?;
+    let xml = render_rss_feed(&content, &args.link, args.title.as_deref(), args.limit);
+
+    if let Some(out_path) = args.output {
+        let expanded = expand_tilde(&out_path);
+        if let Some(parent) = expanded.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).with_context(|| {
+                    format!("failed to create directory {}", parent.display())
+                })?;
+            }
+        }
+        fs::write(&expanded, xml)
+            .with_context(|| format!("failed to write RSS feed to {}", expanded.display()))?;
+        println!("Wrote RSS feed to {}", expanded.display());
+    } else {
+        print!("{xml}");
     }
 
     Ok(())

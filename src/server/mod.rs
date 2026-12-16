@@ -1,14 +1,14 @@
 mod tui;
 
+use crate::plan::parse_document;
 use anyhow::{anyhow, Context, Result};
-use async_trait::async_trait;
 use clap::Args;
 use reqwest::header::{ETAG, IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED};
 use reqwest::StatusCode;
-use russh::server::{Auth, Handler, Msg, Session};
-use russh::{Channel, ChannelId, CryptoVec, MethodSet, Pty};
-use russh_keys::key::{KeyPair, PublicKey};
-use std::collections::HashMap;
+use russh::keys::{Algorithm, HashAlg, PrivateKey};
+use russh::server::{Auth, ChannelOpenHandle, Handler, Msg, Session, VerifiedPublicKey};
+use russh::{Channel, ChannelId, MethodKind, MethodSet, Pty};
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -25,9 +25,13 @@ pub struct ServeArgs {
     #[arg(long, default_value = "0.0.0.0:2222")]
     pub listen: String,
 
-    /// HTTP(S) URL or local file path to plan.txt (defaults to config.plan_path)
+    /// HTTP(S) URL, local plan.txt file, .plans/ directory, or JSON manifest URL (defaults to config.plan_path)
     #[arg(long)]
     pub source: Option<String>,
+
+    /// Default user handle to serve in multi-user mode when SSH username doesn't match (defaults to merged team view)
+    #[arg(long)]
+    pub default_user: Option<String>,
 
     /// Background source polling interval in seconds
     #[arg(long, default_value_t = 60)]
@@ -60,96 +64,355 @@ enum FetchOutcome {
 #[derive(Debug, Clone)]
 enum PlanSource {
     Http(String),
+    HttpManifest(String),
     File(PathBuf),
+    Directory(PathBuf),
 }
 
 impl PlanSource {
     fn parse(raw: &str) -> Self {
         if raw.starts_with("http://") || raw.starts_with("https://") {
-            Self::Http(raw.to_string())
+            let path_part = raw.split('?').next().unwrap_or(raw);
+            if path_part.ends_with(".json") {
+                Self::HttpManifest(raw.to_string())
+            } else {
+                Self::Http(raw.to_string())
+            }
         } else {
-            Self::File(PathBuf::from(raw))
+            let path = PathBuf::from(raw);
+            if path.is_dir() {
+                Self::Directory(path)
+            } else {
+                Self::File(path)
+            }
         }
     }
 
-    async fn fetch(
-        &self,
-        client: &reqwest::Client,
-        cache: &mut HttpCacheHeaders,
-    ) -> Result<FetchOutcome> {
-        match self {
-            PlanSource::Http(url) => {
-                let mut req = client.get(url);
-                if let Some(etag) = &cache.etag {
-                    req = req.header(IF_NONE_MATCH, etag);
-                }
-                if let Some(last_mod) = &cache.last_modified {
-                    req = req.header(IF_MODIFIED_SINCE, last_mod);
-                }
-
-                let resp = req
-                    .send()
-                    .await
-                    .with_context(|| format!("HTTP request failed for {url}"))?;
-                let status = resp.status();
-
-                if status == StatusCode::NOT_MODIFIED {
-                    return Ok(FetchOutcome::NotModified);
-                }
-                if !status.is_success() {
-                    return Err(anyhow!("HTTP {status} when fetching {url}"));
-                }
-
-                if let Some(etag) = resp.headers().get(ETAG).and_then(|v| v.to_str().ok()) {
-                    cache.etag = Some(etag.to_string());
-                }
-                if let Some(lm) = resp
-                    .headers()
-                    .get(LAST_MODIFIED)
-                    .and_then(|v| v.to_str().ok())
-                {
-                    cache.last_modified = Some(lm.to_string());
-                }
-
-                let body = resp
-                    .text()
-                    .await
-                    .with_context(|| format!("failed reading HTTP body from {url}"))?;
-                Ok(FetchOutcome::Updated(body))
-            }
-            PlanSource::File(path) => {
-                let body = tokio::fs::read_to_string(path).await.with_context(|| {
-                    format!("failed reading local plan file {}", path.display())
-                })?;
-                Ok(FetchOutcome::Updated(body))
-            }
-        }
+    fn is_multi_user(&self) -> bool {
+        matches!(self, Self::Directory(_) | Self::HttpManifest(_))
     }
 }
 
-/// Thread-safe plan cache structured so per-user lookup (`<user>.txt`) can be added
-/// without changing the SSH handler interface.
+async fn fetch_http_cached(
+    client: &reqwest::Client,
+    url: &str,
+    cache: &mut HttpCacheHeaders,
+) -> Result<FetchOutcome> {
+    let mut req = client.get(url);
+    if let Some(etag) = &cache.etag {
+        req = req.header(IF_NONE_MATCH, etag);
+    }
+    if let Some(last_mod) = &cache.last_modified {
+        req = req.header(IF_MODIFIED_SINCE, last_mod);
+    }
+
+    let resp = req
+        .send()
+        .await
+        .with_context(|| format!("HTTP request failed for {url}"))?;
+    let status = resp.status();
+
+    if status == StatusCode::NOT_MODIFIED {
+        return Ok(FetchOutcome::NotModified);
+    }
+    if !status.is_success() {
+        return Err(anyhow!("HTTP {status} when fetching {url}"));
+    }
+
+    if let Some(etag) = resp.headers().get(ETAG).and_then(|v| v.to_str().ok()) {
+        cache.etag = Some(etag.to_string());
+    }
+    if let Some(lm) = resp
+        .headers()
+        .get(LAST_MODIFIED)
+        .and_then(|v| v.to_str().ok())
+    {
+        cache.last_modified = Some(lm.to_string());
+    }
+
+    let body = resp
+        .text()
+        .await
+        .with_context(|| format!("failed reading HTTP body from {url}"))?;
+    Ok(FetchOutcome::Updated(body))
+}
+
+fn load_directory_plans(dir: &Path) -> Result<BTreeMap<String, String>> {
+    let mut users = BTreeMap::new();
+    let entries = fs::read_dir(dir)
+        .with_context(|| format!("failed to read plans directory {}", dir.display()))?;
+
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if file_name.starts_with('.') {
+            continue;
+        }
+        let Some(handle) = file_name.strip_suffix(".txt") else {
+            continue;
+        };
+        if handle.is_empty() {
+            continue;
+        }
+        match fs::read_to_string(&path) {
+            Ok(content) => {
+                users.insert(handle.to_ascii_lowercase(), content);
+            }
+            Err(err) => {
+                warn!(path = %path.display(), error = %err, "failed reading user plan file");
+            }
+        }
+    }
+
+    Ok(users)
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(untagged)]
+enum ManifestFormat {
+    Wrapped { users: BTreeMap<String, String> },
+    Flat(BTreeMap<String, String>),
+}
+
+fn resolve_manifest_url(manifest_url: &str, target: &str) -> Result<String> {
+    if target.starts_with("http://") || target.starts_with("https://") {
+        return Ok(target.to_string());
+    }
+    let base = reqwest::Url::parse(manifest_url)
+        .with_context(|| format!("invalid manifest URL {manifest_url}"))?;
+    let joined = base
+        .join(target)
+        .with_context(|| format!("failed resolving {target} relative to {manifest_url}"))?;
+    Ok(joined.into())
+}
+
+async fn poll_manifest(
+    client: &reqwest::Client,
+    manifest_url: &str,
+    caches: &mut HashMap<String, HttpCacheHeaders>,
+    prev_users: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, String>> {
+    let resp = client
+        .get(manifest_url)
+        .send()
+        .await
+        .with_context(|| format!("HTTP request failed for manifest {manifest_url}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(anyhow!("HTTP {status} when fetching manifest {manifest_url}"));
+    }
+    let raw = resp.text().await?;
+    let parsed: ManifestFormat = serde_json::from_str(&raw)
+        .with_context(|| format!("failed to parse multi-user JSON manifest from {manifest_url}"))?;
+    let map = match parsed {
+        ManifestFormat::Wrapped { users } => users,
+        ManifestFormat::Flat(users) => users,
+    };
+
+    let mut result = BTreeMap::new();
+    for (handle, target) in map {
+        let key = handle.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            continue;
+        }
+        let url = resolve_manifest_url(manifest_url, target.trim())?;
+        let cache = caches.entry(url.clone()).or_default();
+        match fetch_http_cached(client, &url, cache).await {
+            Ok(FetchOutcome::Updated(text)) => {
+                result.insert(key, text);
+            }
+            Ok(FetchOutcome::NotModified) => {
+                if let Some(prev) = prev_users.get(&key) {
+                    result.insert(key, prev.clone());
+                }
+            }
+            Err(err) => {
+                warn!(user = %key, url = %url, error = %err, "failed polling user plan; keeping previous copy");
+                if let Some(prev) = prev_users.get(&key) {
+                    result.insert(key, prev.clone());
+                }
+            }
+        }
+    }
+
+    Ok(result)
+}
+
+#[derive(Debug, Clone)]
+enum StoreState {
+    Solo(String),
+    Multi {
+        users: BTreeMap<String, String>,
+        default_user: Option<String>,
+    },
+}
+
+/// Thread-safe plan cache supporting both solo mode and multi-user `.plans/` mode.
 #[derive(Debug, Clone)]
 struct PlanStore {
-    default_plan: Arc<RwLock<String>>,
+    state: Arc<RwLock<StoreState>>,
 }
 
 impl PlanStore {
-    fn new(initial: String) -> Self {
+    fn new_solo(initial: String) -> Self {
         Self {
-            default_plan: Arc::new(RwLock::new(initial)),
+            state: Arc::new(RwLock::new(StoreState::Solo(initial))),
         }
     }
 
-    async fn set_default(&self, content: String) {
-        let mut guard = self.default_plan.write().await;
-        *guard = content;
+    fn new_multi(users: BTreeMap<String, String>, default_user: Option<String>) -> Self {
+        Self {
+            state: Arc::new(RwLock::new(StoreState::Multi {
+                users,
+                default_user: default_user.map(|u| u.trim().to_ascii_lowercase()),
+            })),
+        }
     }
 
-    /// Solo mode serves the configured `plan.txt` regardless of the SSH username.
-    async fn get(&self, _user: Option<&str>) -> String {
-        self.default_plan.read().await.clone()
+    async fn set_solo(&self, content: String) {
+        let mut guard = self.state.write().await;
+        *guard = StoreState::Solo(content);
     }
+
+    async fn set_multi(&self, users: BTreeMap<String, String>) {
+        let mut guard = self.state.write().await;
+        if let StoreState::Multi {
+            users: ref mut cur, ..
+        } = *guard
+        {
+            *cur = users;
+        }
+    }
+
+    async fn snapshot_multi(&self) -> BTreeMap<String, String> {
+        let guard = self.state.read().await;
+        match &*guard {
+            StoreState::Multi { users, .. } => users.clone(),
+            StoreState::Solo(_) => BTreeMap::new(),
+        }
+    }
+
+    async fn get(&self, user: Option<&str>) -> String {
+        let guard = self.state.read().await;
+        match &*guard {
+            StoreState::Solo(content) => content.clone(),
+            StoreState::Multi {
+                users,
+                default_user,
+            } => {
+                let normalized = user
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_ascii_lowercase);
+
+                if let Some(ref handle) = normalized {
+                    if handle == "team" || handle == "all" {
+                        return render_merged_team_plan(users);
+                    }
+                    if let Some(plan) = users.get(handle) {
+                        return plan.clone();
+                    }
+                }
+
+                if let Some(def) = default_user {
+                    if let Some(plan) = users.get(def) {
+                        return plan.clone();
+                    }
+                }
+
+                render_merged_team_plan(users)
+            }
+        }
+    }
+}
+
+/// Build a clean, plain-text merged team `.plan` ordered newest-first by date across all members.
+fn render_merged_team_plan(users: &BTreeMap<String, String>) -> String {
+    if users.is_empty() {
+        return "Team: 0 members\n\nPlan:\n(no .txt plan files found)\n".to_string();
+    }
+
+    let handles: Vec<&str> = users.keys().map(String::as_str).collect();
+    let mut latest_updated: Option<String> = None;
+
+    // date -> Vec<(section_heading, Vec<formatted_entry>)>
+    let mut by_date: BTreeMap<String, Vec<(String, Vec<String>)>> = BTreeMap::new();
+
+    for (handle, raw) in users {
+        let doc = parse_document(raw);
+        if let Some(upd) = doc.updated {
+            if latest_updated.as_ref().is_none_or(|cur| upd > *cur) {
+                latest_updated = Some(upd);
+            }
+        }
+
+        for section in doc.sections {
+            if section.entries.is_empty() {
+                continue;
+            }
+            let heading = match &doc.project {
+                Some(proj) => format!("{} · {}", handle, proj),
+                None => handle.clone(),
+            };
+            let formatted: Vec<String> = section
+                .entries
+                .into_iter()
+                .map(|e| format!("{}{}", e.kind.prefix(), e.text))
+                .collect();
+            by_date
+                .entry(section.date)
+                .or_default()
+                .push((heading, formatted));
+        }
+    }
+
+    let mut out = String::new();
+    out.push_str(&format!(
+        "Team: {} member{} ({})\n",
+        handles.len(),
+        if handles.len() == 1 { "" } else { "s" },
+        handles.join(", ")
+    ));
+    if let Some(upd) = latest_updated {
+        out.push_str(&format!("Updated: {}\n", upd));
+    }
+    out.push_str(&format!(
+        "Members: {}\n\nPlan:\n",
+        handles
+            .iter()
+            .map(|h| format!("ssh {h}@<host>"))
+            .collect::<Vec<_>>()
+            .join(" · ")
+    ));
+
+    let mut first_date = true;
+    for (date, blocks) in by_date.into_iter().rev() {
+        if !first_date {
+            out.push('\n');
+        }
+        first_date = false;
+        if !date.is_empty() {
+            out.push_str(&format!("[{}]\n", date));
+        }
+        for (i, (heading, entries)) in blocks.into_iter().enumerate() {
+            if i > 0 {
+                out.push('\n');
+            }
+            out.push_str(&format!("# {}\n", heading));
+            for entry in entries {
+                out.push_str(&entry);
+                out.push('\n');
+            }
+        }
+    }
+
+    out
 }
 
 struct ChannelState {
@@ -173,7 +436,7 @@ impl ConnectionHandler {
     }
 
     async fn start_channel(&mut self, channel: ChannelId, session: &mut Session) -> Result<()> {
-        session.channel_success(channel);
+        session.channel_success(channel)?;
 
         let content = self.store.get(self.username.as_deref()).await;
         let pty = self.channels.get(&channel).and_then(|c| c.pty);
@@ -181,15 +444,15 @@ impl ConnectionHandler {
         if let Some((cols, rows)) = pty {
             let mut viewer = PlanTui::new(content, cols, rows)?;
             let frame = viewer.enter()?;
-            session.data(channel, CryptoVec::from_slice(&frame));
+            session.data(channel, frame)?;
             if let Some(state) = self.channels.get_mut(&channel) {
                 state.tui = Some(viewer);
             }
         } else {
-            session.data(channel, CryptoVec::from_slice(content.as_bytes()));
-            session.exit_status_request(channel, 0);
-            session.eof(channel);
-            session.close(channel);
+            session.data(channel, content.into_bytes())?;
+            session.exit_status_request(channel, 0)?;
+            session.eof(channel)?;
+            session.close(channel)?;
             self.channels.remove(&channel);
         }
 
@@ -197,7 +460,6 @@ impl ConnectionHandler {
     }
 }
 
-#[async_trait]
 impl Handler for ConnectionHandler {
     type Error = anyhow::Error;
 
@@ -209,17 +471,17 @@ impl Handler for ConnectionHandler {
     async fn auth_publickey(
         &mut self,
         user: &str,
-        _public_key: &PublicKey,
+        _key: VerifiedPublicKey<'_>,
     ) -> Result<Auth, Self::Error> {
         self.username = Some(user.to_string());
         Ok(Auth::Accept)
     }
 
-    async fn auth_keyboard_interactive(
-        &mut self,
+    async fn auth_keyboard_interactive<'a>(
+        &'a mut self,
         user: &str,
         _submethods: &str,
-        _response: Option<russh::server::Response<'async_trait>>,
+        _response: Option<russh::server::Response<'a>>,
     ) -> Result<Auth, Self::Error> {
         self.username = Some(user.to_string());
         Ok(Auth::Accept)
@@ -228,8 +490,9 @@ impl Handler for ConnectionHandler {
     async fn channel_open_session(
         &mut self,
         channel: Channel<Msg>,
+        reply: ChannelOpenHandle,
         _session: &mut Session,
-    ) -> Result<bool, Self::Error> {
+    ) -> Result<(), Self::Error> {
         self.channels.insert(
             channel.id(),
             ChannelState {
@@ -237,7 +500,8 @@ impl Handler for ConnectionHandler {
                 tui: None,
             },
         );
-        Ok(true)
+        reply.accept().await;
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -265,7 +529,7 @@ impl Handler for ConnectionHandler {
         if let Some(state) = self.channels.get_mut(&channel) {
             state.pty = Some((cols, rows));
         }
-        session.channel_success(channel);
+        session.channel_success(channel)?;
         Ok(())
     }
 
@@ -309,7 +573,7 @@ impl Handler for ConnectionHandler {
             state.pty = Some((cols, rows));
             if let Some(viewer) = state.tui.as_mut() {
                 let bytes = viewer.resize(cols, rows)?;
-                session.data(channel, CryptoVec::from_slice(&bytes));
+                session.data(channel, bytes)?;
             }
         }
         Ok(())
@@ -331,22 +595,22 @@ impl Handler for ConnectionHandler {
         match outcome {
             TuiOutcome::Ignored => {}
             TuiOutcome::Redraw(bytes) => {
-                session.data(channel, CryptoVec::from_slice(&bytes));
+                session.data(channel, bytes)?;
             }
             TuiOutcome::Refresh => {
                 let latest = self.store.get(self.username.as_deref()).await;
                 if let Some(viewer) = self.channels.get_mut(&channel).and_then(|c| c.tui.as_mut()) {
                     viewer.set_content(latest);
                     let frame = viewer.render()?;
-                    session.data(channel, CryptoVec::from_slice(&frame));
+                    session.data(channel, frame)?;
                 }
             }
             TuiOutcome::Quit(leave_bytes) => {
                 self.channels.remove(&channel);
-                session.data(channel, CryptoVec::from_slice(&leave_bytes));
-                session.exit_status_request(channel, 0);
-                session.eof(channel);
-                session.close(channel);
+                session.data(channel, leave_bytes)?;
+                session.exit_status_request(channel, 0)?;
+                session.eof(channel)?;
+                session.close(channel)?;
             }
         }
 
@@ -373,10 +637,7 @@ pub async fn run_server(args: ServeArgs) -> Result<()> {
     let source = PlanSource::parse(source_raw);
 
     let host_key = load_or_generate_host_key(&args.host_key)?;
-    let fingerprint = host_key
-        .clone_public_key()
-        .map(|pk| format!("SHA256:{}", pk.fingerprint()))
-        .unwrap_or_else(|_| "unknown".to_string());
+    let fingerprint = host_key.fingerprint(HashAlg::Sha256).to_string();
 
     let http_client = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
@@ -384,20 +645,57 @@ pub async fn run_server(args: ServeArgs) -> Result<()> {
         .build()
         .context("failed to initialize HTTP client")?;
 
-    let mut cache_headers = HttpCacheHeaders::default();
-    let initial_content = match source.fetch(&http_client, &mut cache_headers).await {
-        Ok(FetchOutcome::Updated(text)) => text,
-        Ok(FetchOutcome::NotModified) => String::new(),
-        Err(err) => {
-            warn!(error = %err, source = %source_raw, "initial plan fetch failed; serving placeholder until next poll succeeds");
-            "Plan temporarily unavailable. Retrying shortly.\n".to_string()
+    let mut solo_cache = HttpCacheHeaders::default();
+    let mut multi_caches: HashMap<String, HttpCacheHeaders> = HashMap::new();
+
+    let store = match &source {
+        PlanSource::Http(url) => {
+            let initial = match fetch_http_cached(&http_client, url, &mut solo_cache).await {
+                Ok(FetchOutcome::Updated(text)) => text,
+                Ok(FetchOutcome::NotModified) => String::new(),
+                Err(err) => {
+                    warn!(error = %err, source = %source_raw, "initial plan fetch failed; serving placeholder until next poll succeeds");
+                    "Plan temporarily unavailable. Retrying shortly.\n".to_string()
+                }
+            };
+            PlanStore::new_solo(initial)
+        }
+        PlanSource::File(path) => {
+            let initial = match tokio::fs::read_to_string(path).await {
+                Ok(text) => text,
+                Err(err) => {
+                    warn!(error = %err, source = %source_raw, "initial plan read failed; serving placeholder until next poll succeeds");
+                    "Plan temporarily unavailable. Retrying shortly.\n".to_string()
+                }
+            };
+            PlanStore::new_solo(initial)
+        }
+        PlanSource::Directory(dir) => {
+            let users = match load_directory_plans(dir) {
+                Ok(map) => map,
+                Err(err) => {
+                    warn!(error = %err, source = %source_raw, "initial directory scan failed");
+                    BTreeMap::new()
+                }
+            };
+            PlanStore::new_multi(users, args.default_user.clone())
+        }
+        PlanSource::HttpManifest(url) => {
+            let empty = BTreeMap::new();
+            let users = match poll_manifest(&http_client, url, &mut multi_caches, &empty).await {
+                Ok(map) => map,
+                Err(err) => {
+                    warn!(error = %err, source = %source_raw, "initial manifest fetch failed");
+                    BTreeMap::new()
+                }
+            };
+            PlanStore::new_multi(users, args.default_user.clone())
         }
     };
 
-    let store = PlanStore::new(initial_content);
     let poll_interval = Duration::from_secs(args.poll_secs.max(1));
 
-    // Spawn background poller task with conditional HTTP caching (ETag / If-Modified-Since).
+    // Spawn background poller task.
     {
         let store = store.clone();
         let source = source.clone();
@@ -405,23 +703,41 @@ pub async fn run_server(args: ServeArgs) -> Result<()> {
         let source_label = source_raw.to_string();
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(poll_interval);
-            // Skip immediate first tick since we already performed the initial fetch.
             ticker.tick().await;
             loop {
                 ticker.tick().await;
-                match source.fetch(&client, &mut cache_headers).await {
-                    Ok(FetchOutcome::Updated(text)) => {
-                        store.set_default(text).await;
+                match &source {
+                    PlanSource::Http(url) => {
+                        match fetch_http_cached(&client, url, &mut solo_cache).await {
+                            Ok(FetchOutcome::Updated(text)) => store.set_solo(text).await,
+                            Ok(FetchOutcome::NotModified) => {
+                                debug!(source = %source_label, "plan unchanged (HTTP 304 Not Modified)");
+                            }
+                            Err(err) => {
+                                warn!(error = %err, source = %source_label, "plan poll failed; keeping last known good copy");
+                            }
+                        }
                     }
-                    Ok(FetchOutcome::NotModified) => {
-                        debug!(source = %source_label, "plan unchanged (HTTP 304 Not Modified)");
-                    }
-                    Err(err) => {
-                        warn!(
-                            error = %err,
-                            source = %source_label,
-                            "plan poll failed; continuing to serve last known good copy"
-                        );
+                    PlanSource::File(path) => match tokio::fs::read_to_string(path).await {
+                        Ok(text) => store.set_solo(text).await,
+                        Err(err) => {
+                            warn!(error = %err, source = %source_label, "plan read failed; keeping last known good copy");
+                        }
+                    },
+                    PlanSource::Directory(dir) => match load_directory_plans(dir) {
+                        Ok(users) => store.set_multi(users).await,
+                        Err(err) => {
+                            warn!(error = %err, source = %source_label, "directory poll failed; keeping last known good copies");
+                        }
+                    },
+                    PlanSource::HttpManifest(url) => {
+                        let prev = store.snapshot_multi().await;
+                        match poll_manifest(&client, url, &mut multi_caches, &prev).await {
+                            Ok(users) => store.set_multi(users).await,
+                            Err(err) => {
+                                warn!(error = %err, source = %source_label, "manifest poll failed; keeping last known good copies");
+                            }
+                        }
                     }
                 }
             }
@@ -429,11 +745,16 @@ pub async fn run_server(args: ServeArgs) -> Result<()> {
     }
 
     let ssh_config = Arc::new(russh::server::Config {
-        server_id: russh::SshId::Standard(format!(
-            "SSH-2.0-dotplan_{}",
-            env!("CARGO_PKG_VERSION")
-        )),
-        methods: MethodSet::NONE | MethodSet::PUBLICKEY | MethodSet::KEYBOARD_INTERACTIVE,
+        server_id: russh::SshId::Standard(
+            concat!("SSH-2.0-dotplan_", env!("CARGO_PKG_VERSION")).into(),
+        ),
+        methods: MethodSet::from(
+            &[
+                MethodKind::None,
+                MethodKind::PublicKey,
+                MethodKind::KeyboardInteractive,
+            ][..],
+        ),
         keys: vec![host_key],
         inactivity_timeout: Some(Duration::from_secs(args.idle_timeout_secs.max(1))),
         auth_rejection_time: Duration::from_millis(200),
@@ -451,6 +772,7 @@ pub async fn run_server(args: ServeArgs) -> Result<()> {
     info!(
         listen = %args.listen,
         source = %source_raw,
+        mode = if source.is_multi_user() { "multi-user" } else { "solo" },
         host_key_fingerprint = %fingerprint,
         poll_secs = args.poll_secs.max(1),
         idle_timeout_secs = args.idle_timeout_secs.max(1),
@@ -512,9 +834,9 @@ fn init_tracing() {
 }
 
 /// Load an Ed25519 host key from `path`, or generate and persist one with `0600` permissions.
-pub fn load_or_generate_host_key(path: &Path) -> Result<KeyPair> {
+pub fn load_or_generate_host_key(path: &Path) -> Result<PrivateKey> {
     if path.exists() {
-        let key = russh_keys::load_secret_key(path, None)
+        let key = russh::keys::load_secret_key(path, None)
             .with_context(|| format!("failed to load SSH host key from {}", path.display()))?;
         return Ok(key);
     }
@@ -530,11 +852,11 @@ pub fn load_or_generate_host_key(path: &Path) -> Result<KeyPair> {
         }
     }
 
-    let key = KeyPair::generate_ed25519()
-        .ok_or_else(|| anyhow!("failed to generate Ed25519 host key"))?;
+    let key = PrivateKey::random(&mut russh::keys::key::safe_rng(), Algorithm::Ed25519)
+        .context("failed to generate Ed25519 host key")?;
 
     let mut pem = Vec::new();
-    russh_keys::encode_pkcs8_pem(&key, &mut pem).context("failed to encode Ed25519 host key")?;
+    russh::keys::encode_pkcs8_pem(&key, &mut pem).context("failed to encode Ed25519 host key")?;
 
     write_key_file_0600(path, &pem)?;
     info!(path = %path.display(), "generated new Ed25519 SSH host key");
@@ -590,9 +912,43 @@ mod tests {
         }
 
         let reloaded = load_or_generate_host_key(&key_path).unwrap();
-        let pub1 = generated.clone_public_key().unwrap();
-        let pub2 = reloaded.clone_public_key().unwrap();
-        assert_eq!(pub1, pub2);
-        assert!(!pub1.fingerprint().is_empty());
+        assert_eq!(generated.public_key(), reloaded.public_key());
+        assert!(generated
+            .fingerprint(HashAlg::Sha256)
+            .to_string()
+            .starts_with("SHA256:"));
+    }
+
+    #[tokio::test]
+    async fn loads_multi_user_directory_and_merges_team_view() {
+        let dir = tempdir().unwrap();
+        fs::write(
+            dir.path().join("alice.txt"),
+            "Login: alice\nProject: Rover\nUpdated: 2026-12-16\n\nPlan:\n[2026-12-16]\n* Built chassis\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("bob.txt"),
+            "Login: bob\nProject: Firmware\nUpdated: 2026-12-15\n\nPlan:\n[2026-12-15]\n- Calibrate IMU\n",
+        )
+        .unwrap();
+        // Hidden files should be ignored.
+        fs::write(dir.path().join(".secret.txt"), "ignore me").unwrap();
+
+        let users = load_directory_plans(dir.path()).unwrap();
+        assert_eq!(users.len(), 2);
+
+        let store = PlanStore::new_multi(users, None);
+        let alice = store.get(Some("Alice")).await;
+        assert!(alice.contains("Project: Rover"));
+
+        let bob = store.get(Some("bob")).await;
+        assert!(bob.contains("Project: Firmware"));
+
+        let merged = store.get(Some("team")).await;
+        assert!(merged.contains("Team: 2 members (alice, bob)"));
+        assert!(merged.contains("Updated: 2026-12-16"));
+        assert!(merged.contains("[2026-12-16]\n# alice · Rover\n* Built chassis\n"));
+        assert!(merged.contains("[2026-12-15]\n# bob · Firmware\n- Calibrate IMU\n"));
     }
 }

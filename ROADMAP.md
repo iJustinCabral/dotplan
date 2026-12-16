@@ -32,20 +32,24 @@ Living roadmap for upcoming releases, ideas, and open-source milestones.
 
 ---
 
-## Up Next (`v0.3.0+`) — Crypto, Multi-User & Distribution
+## Shipped (`v0.3.0`)
 
-- [ ] **Post-Quantum SSH Key Exchange:** Upgrade `russh` (`0.54+`) to advertise `mlkem768x25519-sha256` and silence OpenSSH's post-quantum KEX warning on modern clients.
-- [ ] **Multi-User `.plans/` Mode:** Allow `--source` to point at a `.plans/` directory (or index manifest) so teams and small studios can host `ssh alice@plan.example.com`, `ssh bob@plan.example.com`, and a merged team/studio view from a single binary.
+- [x] **Post-Quantum SSH Key Exchange:** Upgraded to `russh 0.66` with pure-Rust `kex-mlkem` (`mlkem768x25519-sha256`), eliminating OpenSSH's post-quantum KEX warning with zero C/CMake dependencies.
+- [x] **Multi-User `.plans/` Mode:** Point `--source` at a local `.plans/` directory of `<user>.txt` files or a JSON manifest URL to serve `ssh alice@host`, `ssh bob@host`, and a chronological merged team view (`ssh team@host`) from one binary.
+- [x] **CLI Standup & Feed Commands:** Added `dotplan log --days <n> [--project] [--json]` and `dotplan rss --link <url> [--output <path>]` for RSS 2.0 XML export.
+- [x] **Automated Release Pipeline:** Single `git tag vX.Y.Z` automatically publishes GitHub Releases (4 targets + SHA256s), updates `iJustinCabral/homebrew-tap`, publishes to `crates.io`, and dispatches release notifications to `dotplan-site`.
+
+---
+
+## Up Next (`v0.4.0+`) — Ecosystem & Scale
+
 - [ ] **Package Managers & Containers:**
-  - [x] Homebrew tap (`brew install iJustinCabral/tap/dotplan` via [homebrew-tap](https://github.com/iJustinCabral/homebrew-tap), auto-updated from `release.yml` when `HOMEBREW_TAP_TOKEN` is set).
+  - [x] Homebrew tap (`brew install iJustinCabral/tap/dotplan` via [homebrew-tap](https://github.com/iJustinCabral/homebrew-tap), auto-updated from `release.yml`).
   - [ ] Submit to `homebrew-core` for plain `brew install dotplan` (eligible once repo crosses 75+ GitHub stars / ~30 days old).
-  - [x] Publish to `crates.io` (`cargo install dotplan`, live at [crates.io/crates/dotplan](https://crates.io/crates/dotplan) + auto-published from `release.yml` when `CARGO_REGISTRY_TOKEN` is set).
+  - [x] Publish to `crates.io` (`cargo install dotplan`, live at [crates.io/crates/dotplan](https://crates.io/crates/dotplan) + auto-published from `release.yml`).
   - [ ] Automated multi-arch container images on GHCR (`ghcr.io/<owner>/dotplan`).
 - [x] **Community Stats & Opt-In `.plan` Directory (`dotplan.sh`):**
   - **Privacy-respecting install counts:** Pulls public GitHub Release `.tar.gz` download counts and stars into the `dotplan.sh` telemetry strip (build-time + cached client refresh) with zero phone-home telemetry in the binary.
   - **Opt-in live `.plan` directory ("finger ring"):** Backed by `public/directory.json` on `dotplan.sh` (also served at `https://dotplan.sh/directory.json`) with one-click PR onboarding for builders running `dotplan serve`.
-- [ ] **Automated Release → Website Sync (`dotplan` → `dotplan-site`):**
-  - Trigger a `repository_dispatch` webhook from `dotplan` on `v*` releases (or run a local agent skill) that inspects the release diff, updates `dotplan.sh` (`index.astro`, `/llms.txt`, `/format.txt`), captures desktop + mobile headless browser screenshots, and opens a Pull Request on `dotplan-site` with preview images + DigitalOcean Deploy Preview URL for human approval before merging.
-- [ ] **CLI Quality-of-Life:**
-  - `dotplan log --days <n>` — filter recent date blocks for weekly standups or changelogs.
-  - Optional RSS/Atom feed generator from `plan.txt` sections so readers can subscribe in feed readers alongside `ssh`.
+- [x] **Release → Website Sync Automation (`dotplan` → `dotplan-site`):**
+  - Dispatches `dotplan-release` from `release.yml` + local agent skill (`sync-dotplan-site`) and Playwright preview screenshot script in `dotplan-site` to open reviewable PRs with desktop/mobile screenshots on every release.

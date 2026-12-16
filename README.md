@@ -73,6 +73,13 @@ dotplan edit
 dotplan status
 dotplan status --json
 
+# Filter recent date blocks (weekly standups / changelogs)
+dotplan log --days 7
+dotplan log --days 14 --project dotplan --json
+
+# Export an RSS 2.0 XML feed from plan.txt
+dotplan rss --link https://example.com/plan.txt --output ./public/plan.xml
+
 # Print plan.txt (or structured JSON for scripts/agents)
 dotplan show
 dotplan show --json
@@ -148,12 +155,24 @@ ssh -T -p 2222 localhost
 ssh -p 2222 localhost
 ```
 
+### Multi-User `.plans/` Mode
+
+Point `--source` at a directory of `<user>.txt` files (or a JSON manifest URL mapping handles to `.txt` URLs):
+
+```bash
+dotplan serve --listen 0.0.0.0:22 --source /var/www/.plans/
+```
+
+- `ssh alice@plan.example.com` serves `alice.txt`.
+- `ssh team@plan.example.com` (or any unmatched username) serves a chronological **merged team view** across all members (override with `--default-user <handle>`).
+
 ### Server Options
 
 | Flag | Default | Description |
 | --- | --- | --- |
 | `--listen <addr>` | `0.0.0.0:2222` | Bind address and port |
-| `--source <url-or-path>` | `config.plan_path` | HTTP(S) URL or local path to `plan.txt` |
+| `--source <url-or-path>` | `config.plan_path` | HTTP(S) URL, local `plan.txt`, `.plans/` dir, or `.json` manifest URL |
+| `--default-user <handle>` | *(merged team view)* | Default member handle in multi-user mode |
 | `--poll-secs <secs>` | `60` | Background refresh interval in seconds |
 | `--host-key <path>` | `./dotplan_host_key` | Path to Ed25519 host key (auto-generated with `0600` if absent) |
 | `--idle-timeout-secs <secs>` | `300` | Per-connection idle timeout |

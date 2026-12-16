@@ -48,6 +48,8 @@ dotplan project "<project name>"
 dotplan project --rename "<new title>" [--from "<old title>"]
 dotplan project --list
 dotplan status [--json]
+dotplan log --days 7 [--project "<name>"] [--json]
+dotplan rss --link "https://example.com/plan.txt" [--output ./public/plan.xml]
 dotplan show --json
 dotplan push
 ```
