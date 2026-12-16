@@ -185,12 +185,10 @@ impl PlanTui {
                         changed = true;
                     }
                 }
-                c if !c.is_control() => {
-                    if self.search_query.chars().count() < 64 {
-                        self.search_query.push(c);
-                        self.recompute_matches(true);
-                        changed = true;
-                    }
+                c if !c.is_control() && self.search_query.chars().count() < 64 => {
+                    self.search_query.push(c);
+                    self.recompute_matches(true);
+                    changed = true;
                 }
                 _ => {}
             }
@@ -205,7 +203,7 @@ impl PlanTui {
 
     fn handle_help_bytes(&mut self, data: &[u8]) -> Result<TuiOutcome> {
         let action = parse_input(data);
-        if matches!(action, InputAction::Quit) {
+        if action == InputAction::Quit {
             return Ok(TuiOutcome::Quit(self.leave()));
         }
         if matches!(action, InputAction::ToggleHelp | InputAction::Escape)
@@ -330,10 +328,10 @@ impl PlanTui {
             self.current_match = Some(0);
             self.scroll_to_line(self.match_lines[0]);
         } else {
-            self.current_match = self
-                .current_match
-                .map(|m| m.min(self.match_lines.len() - 1))
-                .or(Some(0));
+            self.current_match = Some(
+                self.current_match
+                    .map_or(0, |m| m.min(self.match_lines.len() - 1)),
+            );
         }
     }
 
