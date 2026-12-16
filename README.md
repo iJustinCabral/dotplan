@@ -23,10 +23,10 @@ One-liner shell script (Linux x86_64/ARM64 & macOS, verifies SHA256):
 curl -fsSL https://dotplan.sh/install.sh | sh
 ```
 
-Or build from source with Cargo:
+Or install via Cargo (`crates.io`):
 
 ```bash
-cargo install --git https://github.com/iJustinCabral/dotplan
+cargo install dotplan
 ```
 
 ## Quick Start

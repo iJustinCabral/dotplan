@@ -39,7 +39,7 @@ Living roadmap for upcoming releases, ideas, and open-source milestones.
 - [ ] **Package Managers & Containers:**
   - [x] Homebrew tap (`brew install iJustinCabral/tap/dotplan` via [homebrew-tap](https://github.com/iJustinCabral/homebrew-tap), auto-updated from `release.yml` when `HOMEBREW_TAP_TOKEN` is set).
   - [ ] Submit to `homebrew-core` for plain `brew install dotplan` (eligible once repo crosses 75+ GitHub stars / ~30 days old).
-  - [ ] Publish to `crates.io` (`cargo install dotplan`, `Cargo.toml` ready + auto-published from `release.yml` when `CARGO_REGISTRY_TOKEN` is set).
+  - [x] Publish to `crates.io` (`cargo install dotplan`, live at [crates.io/crates/dotplan](https://crates.io/crates/dotplan) + auto-published from `release.yml` when `CARGO_REGISTRY_TOKEN` is set).
   - [ ] Automated multi-arch container images on GHCR (`ghcr.io/<owner>/dotplan`).
 - [x] **Community Stats & Opt-In `.plan` Directory (`dotplan.sh`):**
   - **Privacy-respecting install counts:** Pulls public GitHub Release `.tar.gz` download counts and stars into the `dotplan.sh` telemetry strip (build-time + cached client refresh) with zero phone-home telemetry in the binary.
