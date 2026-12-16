@@ -43,6 +43,8 @@ Living roadmap for upcoming releases, ideas, and open-source milestones.
 - [ ] **Community Stats & Opt-In `.plan` Directory (`dotplan.sh`):**
   - **Privacy-respecting install counts:** Pull public GitHub Release asset download counts (plus future `crates.io` / Homebrew stats) to show total installs on `dotplan.sh` with zero phone-home telemetry in the binary.
   - **Opt-in live `.plan` directory ("finger ring"):** Let anyone hosting a public `dotplan serve` server list their `ssh` address + `plan.txt` URL (e.g. via a simple JSON PR) to showcase active builders and live server count on `dotplan.sh`.
+- [ ] **Automated Release → Website Sync (`dotplan` → `dotplan-site`):**
+  - Trigger a `repository_dispatch` webhook from `dotplan` on `v*` releases (or run a local agent skill) that inspects the release diff, updates `dotplan.sh` (`index.astro`, `/llms.txt`, `/format.txt`), captures desktop + mobile headless browser screenshots, and opens a Pull Request on `dotplan-site` with preview images + DigitalOcean Deploy Preview URL for human approval before merging.
 - [ ] **CLI Quality-of-Life:**
   - `dotplan log --days <n>` — filter recent date blocks for weekly standups or changelogs.
   - Optional RSS/Atom feed generator from `plan.txt` sections so readers can subscribe in feed readers alongside `ssh`.
