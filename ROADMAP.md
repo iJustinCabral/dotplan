@@ -40,9 +40,9 @@ Living roadmap for upcoming releases, ideas, and open-source milestones.
   - Publish to `crates.io` (`cargo install dotplan`).
   - Homebrew formula/tap (`brew install dotplan`).
   - Automated multi-arch container images on GHCR (`ghcr.io/<owner>/dotplan`).
-- [ ] **Community Stats & Opt-In `.plan` Directory (`dotplan.sh`):**
-  - **Privacy-respecting install counts:** Pull public GitHub Release asset download counts (plus future `crates.io` / Homebrew stats) to show total installs on `dotplan.sh` with zero phone-home telemetry in the binary.
-  - **Opt-in live `.plan` directory ("finger ring"):** Let anyone hosting a public `dotplan serve` server list their `ssh` address + `plan.txt` URL (e.g. via a simple JSON PR) to showcase active builders and live server count on `dotplan.sh`.
+- [x] **Community Stats & Opt-In `.plan` Directory (`dotplan.sh`):**
+  - **Privacy-respecting install counts:** Pulls public GitHub Release `.tar.gz` download counts and stars into the `dotplan.sh` telemetry strip (build-time + cached client refresh) with zero phone-home telemetry in the binary.
+  - **Opt-in live `.plan` directory ("finger ring"):** Backed by `public/directory.json` on `dotplan.sh` (also served at `https://dotplan.sh/directory.json`) with one-click PR onboarding for builders running `dotplan serve`.
 - [ ] **Automated Release → Website Sync (`dotplan` → `dotplan-site`):**
   - Trigger a `repository_dispatch` webhook from `dotplan` on `v*` releases (or run a local agent skill) that inspects the release diff, updates `dotplan.sh` (`index.astro`, `/llms.txt`, `/format.txt`), captures desktop + mobile headless browser screenshots, and opens a Pull Request on `dotplan-site` with preview images + DigitalOcean Deploy Preview URL for human approval before merging.
 - [ ] **CLI Quality-of-Life:**
