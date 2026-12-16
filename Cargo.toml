@@ -4,10 +4,13 @@ version = "0.2.0"
 edition = "2021"
 rust-version = "1.84"
 description = "Low-friction CLI and read-only SSH server for Carmack-style plain-text .plan files"
+homepage = "https://dotplan.sh"
+repository = "https://github.com/iJustinCabral/dotplan"
 license = "MIT"
 readme = "README.md"
 keywords = ["plan", "cli", "ssh", "tui", "finger"]
 categories = ["command-line-utilities", "network-programming"]
+exclude = [".github/*", "deploy/*", "Dockerfile", "ROADMAP.md"]
 
 [dependencies]
 anyhow = "1.0"
