@@ -211,14 +211,11 @@ impl PlanTui {
                 self.mode = ViewMode::Normal;
                 Ok(TuiOutcome::Redraw(self.render()?))
             }
-            _ => {
-                if matches!(data, b" " | b"\r" | b"\n") {
-                    self.mode = ViewMode::Normal;
-                    Ok(TuiOutcome::Redraw(self.render()?))
-                } else {
-                    Ok(TuiOutcome::Ignored)
-                }
+            _ if matches!(data, b" " | b"\r" | b"\n") => {
+                self.mode = ViewMode::Normal;
+                Ok(TuiOutcome::Redraw(self.render()?))
             }
+            _ => Ok(TuiOutcome::Ignored),
         }
     }
 
@@ -522,7 +519,7 @@ impl PlanTui {
     }
 }
 
-fn render_help_overlay(frame: &mut ratatui::Frame, area: Rect) {
+fn render_help_overlay(frame: &mut ratatui::Frame<'_>, area: Rect) {
     let popup_w = 50u16.min(area.width.saturating_sub(2)).max(20);
     let popup_h = 13u16.min(area.height.saturating_sub(2)).max(6);
     let x = area.x + area.width.saturating_sub(popup_w) / 2;
