@@ -150,31 +150,38 @@ fn main() -> ExitCode {
 
 fn run() -> Result<()> {
     let cli = Cli::parse();
-    let config_path = resolve_config_path(cli.config.as_deref())?;
     let plan_override = cli.plan_path.as_deref().map(expand_tilde);
 
     match cli.command {
-        Commands::Init(args) => cmd_init(&config_path, plan_override, args),
-        Commands::Done(args) => cmd_add_entry(
-            &config_path,
-            plan_override,
-            EntryKind::Done,
-            &args.message,
-            args.push,
-        ),
-        Commands::Todo(args) => cmd_add_entry(
-            &config_path,
-            plan_override,
-            EntryKind::Todo,
-            &args.message,
-            args.push,
-        ),
-        Commands::Fix(args) => cmd_fix(&config_path, plan_override, args),
-        Commands::Project(args) => cmd_project(&config_path, plan_override, args),
-        Commands::Edit => cmd_edit(&config_path, plan_override),
-        Commands::Show(args) => cmd_show(&config_path, plan_override, args),
-        Commands::Push(args) => cmd_push(&config_path, plan_override, args.message.as_deref()),
-        Commands::Serve(args) => cmd_serve(&config_path, plan_override, args),
+        Commands::Serve(args) => cmd_serve(cli.config.as_deref(), plan_override, args),
+        cmd => {
+            let config_path = resolve_config_path(cli.config.as_deref())?;
+            match cmd {
+                Commands::Init(args) => cmd_init(&config_path, plan_override, args),
+                Commands::Done(args) => cmd_add_entry(
+                    &config_path,
+                    plan_override,
+                    EntryKind::Done,
+                    &args.message,
+                    args.push,
+                ),
+                Commands::Todo(args) => cmd_add_entry(
+                    &config_path,
+                    plan_override,
+                    EntryKind::Todo,
+                    &args.message,
+                    args.push,
+                ),
+                Commands::Fix(args) => cmd_fix(&config_path, plan_override, args),
+                Commands::Project(args) => cmd_project(&config_path, plan_override, args),
+                Commands::Edit => cmd_edit(&config_path, plan_override),
+                Commands::Show(args) => cmd_show(&config_path, plan_override, args),
+                Commands::Push(args) => {
+                    cmd_push(&config_path, plan_override, args.message.as_deref())
+                }
+                Commands::Serve(_) => unreachable!(),
+            }
+        }
     }
 }
 
@@ -596,12 +603,15 @@ fn cmd_push(
 }
 
 fn cmd_serve(
-    config_path: &Path,
+    explicit_config: Option<&Path>,
     plan_override: Option<PathBuf>,
     mut args: server::ServeArgs,
 ) -> Result<()> {
     if args.source.is_none() {
-        let cfg = load_effective_config(config_path, plan_override).context(
+        let config_path = resolve_config_path(explicit_config).context(
+            "no --source provided and could not resolve config path",
+        )?;
+        let cfg = load_effective_config(&config_path, plan_override).context(
             "no --source provided and could not load plan_path from config",
         )?;
         args.source = Some(cfg.plan_path.to_string_lossy().into_owned());
