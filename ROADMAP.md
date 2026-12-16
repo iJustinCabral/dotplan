@@ -37,6 +37,9 @@ Living roadmap for upcoming releases, ideas, and open-source milestones.
   - Publish to `crates.io` (`cargo install dotplan`).
   - Homebrew formula/tap (`brew install dotplan`).
   - Automated multi-arch container images on GHCR (`ghcr.io/<owner>/dotplan`).
+- [ ] **Community Stats & Opt-In `.plan` Directory (`dotplan.sh`):**
+  - **Privacy-respecting install counts:** Pull public GitHub Release asset download counts (plus future `crates.io` / Homebrew stats) to show total installs on `dotplan.sh` with zero phone-home telemetry in the binary.
+  - **Opt-in live `.plan` directory ("finger ring"):** Let anyone hosting a public `dotplan serve` server list their `ssh` address + `plan.txt` URL (e.g. via a simple JSON PR) to showcase active builders and live server count on `dotplan.sh`.
 - [ ] **CLI Quality-of-Life:**
   - `dotplan status` — compact one-screen summary of current project, last update date, and open `- ` count.
   - `dotplan log --days <n>` — filter recent date blocks for weekly standups or changelogs.
