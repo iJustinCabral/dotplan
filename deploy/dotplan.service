@@ -1,0 +1,37 @@
+[Unit]
+Description=dotplan read-only SSH .plan server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Runs as an ephemeral unprivileged user with persistent state in /var/lib/dotplan
+DynamicUser=yes
+StateDirectory=dotplan
+
+# Allow binding privileged port 22 without running as root
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+
+# Replace https://example.com/plan.txt with your public plan.txt URL (or a local path).
+# Change --listen to 0.0.0.0:2222 if your system sshd remains on port 22.
+ExecStart=/usr/local/bin/dotplan serve \
+  --listen 0.0.0.0:22 \
+  --source https://example.com/plan.txt \
+  --poll-secs 60 \
+  --host-key /var/lib/dotplan/host_key \
+  --idle-timeout-secs 300 \
+  --max-connections 64
+
+Restart=on-failure
+RestartSec=5s
+
+# Resource and sandboxing limits (friendly to 512MB VPS instances)
+MemoryMax=64M
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target

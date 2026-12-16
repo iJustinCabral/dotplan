@@ -133,6 +133,29 @@ ssh -p 2222 localhost
 | `--idle-timeout-secs <secs>` | `300` | Per-connection idle timeout |
 | `--max-connections <n>` | `64` | Maximum concurrent SSH connections |
 
+### Deploying on a VPS (`systemd`)
+
+Download the pre-built Linux binary from GitHub Releases to `/usr/local/bin/dotplan`, install [`deploy/dotplan.service`](deploy/dotplan.service), edit `--source` (and `--listen`), and enable it:
+
+```bash
+sudo cp deploy/dotplan.service /etc/systemd/system/dotplan.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now dotplan
+sudo journalctl -u dotplan -f
+```
+
+The service runs unprivileged (`DynamicUser=yes`), stores its Ed25519 host key persistently in `/var/lib/dotplan/host_key`, caps memory at 64 MB, and grants `CAP_NET_BIND_SERVICE` so it can bind port `22` without running as `root` (move admin `sshd` to another port first if using port `22`).
+
+### Deploying with Docker
+
+```bash
+docker build -t dotplan .
+docker run -d --name dotplan \
+  -p 2222:2222 \
+  -v dotplan_data:/var/lib/dotplan \
+  dotplan --listen 0.0.0.0:2222 --source https://example.com/plan.txt --host-key /var/lib/dotplan/host_key
+```
+
 ## License
 
 MIT
