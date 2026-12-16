@@ -330,6 +330,21 @@ fn style_plan_lines(content: &str) -> Vec<Line<'static>> {
                     .fg(Color::Cyan)
                     .add_modifier(Modifier::BOLD),
             )));
+        } else if let Some(rest) = raw_line.strip_prefix("# ") {
+            out.push(Line::from(vec![
+                Span::styled(
+                    "# ",
+                    Style::default()
+                        .fg(Color::DarkGray)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    rest.to_string(),
+                    Style::default()
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
+                ),
+            ]));
         } else if let Some(rest) = raw_line.strip_prefix("* ") {
             out.push(Line::from(vec![
                 Span::styled(

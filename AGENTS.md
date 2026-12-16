@@ -45,11 +45,17 @@ dotplan done "<completed item>"
 dotplan todo "<open item>"
 dotplan fix "<resolved item>"
 dotplan project "<project name>"
+dotplan project --rename "<new title>" [--from "<old title>"]
+dotplan project --list
 dotplan show --json
 dotplan push
 ```
 
-Append `--push` (`-p`) to `done`, `todo`, `fix`, or `project` to immediately stage, commit, and push `plan.txt` in its containing git repository.
+Optional entry flags:
+- `-P` / `--project "<name>"` on `done`, `todo`, or `fix` targets a specific project subsection without switching the active `Project:` header.
+- `-p` / `--push` on `done`, `todo`, `fix`, or `project` immediately stages, commits, and pushes `plan.txt` in its containing git repository.
+
+Entries in each modified block are automatically sorted stably as `* ` (done) → `+ ` (fix) → `- ` (todo).
 
 To inspect open `- ` items programmatically before resolving one:
 

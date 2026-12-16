@@ -20,9 +20,11 @@ Living roadmap for upcoming releases, ideas, and open-source milestones.
 
 ---
 
-## `v0.1.1` / `v0.2.0` — Server & Crypto Polish
+## `v0.2.0` — CLI Ergonomics, Multi-Project & Server Polish
 
-- [x] **No-`$HOME` Support for `dotplan serve`:** Avoid requiring `$HOME`/config lookup when `--source` is explicit (clean compatibility with `systemd` `DynamicUser=yes` and minimal containers — landed on `main`, ready to tag `v0.1.1`).
+- [x] **No-`$HOME` Support for `dotplan serve`:** Avoid requiring `$HOME`/config lookup when `--source` is explicit (clean compatibility with `systemd` `DynamicUser=yes` and minimal containers).
+- [x] **Automatic Entry Sorting (`*` → `+` → `-`):** Stably sort each modified date/project block so completed tasks sit on top, fixes (`+`) next, and unfinished (`-`) items at the bottom.
+- [x] **Multi-Project Workflows & Project Renaming:** Support multiple `# <Project>` subsections inside one `plan.txt`, interactive `dotplan project` switching/creation/renaming, `--rename` / `--from` / `--list` flags, and `-P`/`--project` entry targeting.
 - [ ] **Post-Quantum SSH Key Exchange:** Upgrade `russh` (`0.54+`) to advertise `mlkem768x25519-sha256` and silence OpenSSH's post-quantum KEX warning on modern clients.
 - [ ] **Conditional HTTP Polling:** Support `ETag` and `If-Modified-Since` headers in the background poller to minimize bandwidth on frequent polls.
 - [ ] **Startup Fingerprint Logging:** Log the SHA256 Ed25519 host-key fingerprint on `dotplan serve` startup so operators can publish it on their site.

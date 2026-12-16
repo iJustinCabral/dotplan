@@ -47,13 +47,18 @@ dotplan done "Flashed firmware and verified UART output"
 # Log an open / broken / next-up item (- )
 dotplan todo "Measure power draw under peak load"
 
-# Resolve an item (+ )
+# Resolve an item (+ ) in place, or run interactively to pick from open `- ` items:
 dotplan fix "Fixed I2C pull-up resistor value"
-# Or run interactively to pick from open `- ` items:
 dotplan fix
 
-# Update the active Project header (and optional status_file)
+# Switch, create, or rename projects interactively (or pass explicit flags)
+dotplan project
 dotplan project "Bench Computer v2"
+dotplan project --rename "Bench Computer v2 (Pi 5)"
+dotplan project --list
+
+# Target a specific project for a single entry without switching the active header
+dotplan done "Shipped v0.2 sorting" --project dotplan -p
 
 # Open plan.txt in $EDITOR (fallback: vi)
 dotplan edit
@@ -92,7 +97,8 @@ Plan:
 
 - `Login:` and `Name:` header lines are preserved verbatim.
 - `Updated: YYYY-MM-DD` is automatically bumped to today's local date on every write.
-- Entries are grouped under `[YYYY-MM-DD]` headers ordered newest-first directly below `Plan:`.
+- Entries are grouped under `[YYYY-MM-DD]` headers ordered newest-first directly below `Plan:`, automatically sorted within each block as `* ` (completed), `+ ` (resolved), then `- ` (open).
+- When using multiple projects in one `plan.txt`, entries are grouped cleanly under `# <Project Name>` subsections within each date block.
 
 ## Configuration (`~/.config/dotplan/config.toml`)
 

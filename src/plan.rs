@@ -18,12 +18,25 @@ impl EntryKind {
             EntryKind::Note => "",
         }
     }
+
+    /// Sort priority within a date or project block:
+    /// `* ` (done) first, `+ ` (fix) next, `- ` (todo) last, freeform notes after.
+    fn sort_rank(self) -> u8 {
+        match self {
+            EntryKind::Done => 0,
+            EntryKind::Fix => 1,
+            EntryKind::Todo => 2,
+            EntryKind::Note => 3,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PlanEntry {
     pub kind: EntryKind,
     pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -37,6 +50,7 @@ pub struct PlanDocument {
     pub login: Option<String>,
     pub name: Option<String>,
     pub project: Option<String>,
+    pub projects: Vec<String>,
     pub updated: Option<String>,
     pub sections: Vec<PlanSection>,
 }
@@ -45,6 +59,7 @@ pub struct PlanDocument {
 pub struct OpenTodo {
     pub line_index: usize,
     pub date: Option<String>,
+    pub project: Option<String>,
     pub text: String,
 }
 
@@ -75,15 +90,47 @@ pub fn scaffold_plan(login: &str, name: &str, project: Option<&str>, date: &str)
     out
 }
 
-/// Append a `* `, `- `, or `+ ` entry under `[date]` (creating the date section at the top
-/// of `Plan:` if needed) and bump the `Updated:` header to `date`.
-///
-/// Untouched header lines (`Login:`, `Name:`, custom fields) and older date sections are
-/// preserved byte-for-byte.
+/// Return all unique project names referenced in `plan.txt` (active `Project:` header first,
+/// followed by any `# <Project>` subsection headings in order of appearance).
+pub fn list_projects(content: &str) -> Vec<String> {
+    let lines = split_lines_lossless(content);
+    list_projects_from_lines(&lines)
+}
+
+/// Return the active `Project:` header value, if present.
+pub fn active_project(content: &str) -> Option<String> {
+    let lines = split_lines_lossless(content);
+    active_project_from_lines(&lines)
+}
+
+/// Append a `* `, `- `, or `+ ` entry under `[date]` (and under `# <project>` when multiple
+/// projects are in use or `target_project` is explicitly different), stably sorting the modified
+/// block (`* ` -> `+ ` -> `- `) and bumping `Updated:` to `date`.
+#[cfg(test)]
 pub fn add_entry(content: &str, kind: EntryKind, message: &str, date: &str) -> String {
+    add_entry_for_project(content, kind, message, date, None)
+}
+
+/// Same as `add_entry`, with an optional explicit `target_project` override.
+pub fn add_entry_for_project(
+    content: &str,
+    kind: EntryKind,
+    message: &str,
+    date: &str,
+    target_project: Option<&str>,
+) -> String {
     let eol = detect_eol(content);
     let had_trailing_newline = content.ends_with('\n') || content.is_empty();
     let mut lines = split_lines_lossless(content);
+
+    let header_project = active_project_from_lines(&lines);
+    let effective_project = target_project
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| header_project.clone());
+
+    let known_projects = list_projects_from_lines(&lines);
 
     update_updated_header(&mut lines, date);
 
@@ -97,47 +144,66 @@ pub fn add_entry(content: &str, kind: EntryKind, message: &str, date: &str) -> S
         first_body += 1;
     }
 
-    if first_body < lines.len() && lines[first_body].trim() == target_header {
-        // Today's date section already exists at the top of Plan:.
-        // Walk until the next [YYYY-MM-DD] header (or EOF), then back up over trailing blank lines.
-        let mut scan = first_body + 1;
-        while scan < lines.len() && parse_date_header(&lines[scan]).is_none() {
-            scan += 1;
-        }
-        let mut insert_at = scan;
-        while insert_at > first_body + 1 && lines[insert_at - 1].trim().is_empty() {
-            insert_at -= 1;
-        }
-        lines.insert(insert_at, entry_line);
+    let date_header_idx = if first_body < lines.len() && lines[first_body].trim() == target_header {
+        first_body
     } else {
-        // Insert a new [YYYY-MM-DD] block directly below `Plan:`.
+        // Insert a new [YYYY-MM-DD] header directly below `Plan:`.
         let has_existing_body = first_body < lines.len();
         let insert_at = plan_idx + 1;
 
-        // If there were blank lines right after `Plan:` before an existing section, remove them
-        // so we control exact single-blank-line separation cleanly.
         if first_body > insert_at && has_existing_body {
             lines.drain(insert_at..first_body);
         } else if !has_existing_body {
-            // Remove trailing blank lines after empty `Plan:`
             lines.truncate(insert_at);
         }
 
         if has_existing_body {
-            lines.splice(
-                insert_at..insert_at,
-                [target_header, entry_line, String::new()],
-            );
+            lines.splice(insert_at..insert_at, [target_header, String::new()]);
         } else {
-            lines.splice(insert_at..insert_at, [target_header, entry_line]);
+            lines.insert(insert_at, target_header);
         }
+        insert_at
+    };
+
+    let date_end = find_date_section_end(&lines, date_header_idx);
+    let date_has_project_headers = lines[date_header_idx + 1..date_end]
+        .iter()
+        .any(|l| parse_project_header(l).is_some());
+
+    let target_differs_from_header = match (&effective_project, &header_project) {
+        (Some(eff), Some(hdr)) => !eff.eq_ignore_ascii_case(hdr),
+        (Some(_), None) => true,
+        _ => false,
+    };
+
+    let use_project_heading = effective_project.is_some()
+        && (date_has_project_headers || known_projects.len() > 1 || target_differs_from_header);
+
+    if use_project_heading {
+        let project_name = effective_project.unwrap_or_default();
+        insert_entry_into_project_subsection(
+            &mut lines,
+            date_header_idx,
+            &project_name,
+            header_project.as_deref(),
+            entry_line,
+        );
+    } else {
+        // Single-project flat block directly under [YYYY-MM-DD].
+        let mut insert_at = date_end;
+        while insert_at > date_header_idx + 1 && lines[insert_at - 1].trim().is_empty() {
+            insert_at -= 1;
+        }
+        lines.insert(insert_at, entry_line);
+        let block_end = insert_at + 1;
+        sort_entry_range(&mut lines, date_header_idx + 1, block_end);
     }
 
     join_lines_lossless(&lines, eol, had_trailing_newline)
 }
 
-/// Replace an existing `- ` todo at `line_index` in place with `+ <final_message>` and bump
-/// the `Updated:` header to `date`. Preserves every other line byte-for-byte.
+/// Replace an existing `- ` todo at `line_index` in place with `+ <final_message>`,
+/// stably sort its surrounding entry block (`* ` -> `+ ` -> `- `), and bump `Updated:` to `date`.
 pub fn resolve_todo_at_line(
     content: &str,
     line_index: usize,
@@ -150,47 +216,131 @@ pub fn resolve_todo_at_line(
 
     if line_index < lines.len() {
         lines[line_index] = format!("+ {}", final_message.trim());
+        let (start, end) = enclosing_entry_block(&lines, line_index);
+        sort_entry_range(&mut lines, start, end);
     }
     update_updated_header(&mut lines, date);
 
     join_lines_lossless(&lines, eol, had_trailing_newline)
 }
 
-/// Resolve a matching open `- ` entry in place with `+ <message>` (and bump `Updated:`),
+/// Resolve a matching open `- ` entry in place with `+ <message>` (and sort its block + bump `Updated:`),
 /// or append `+ <message>` under today's `[date]` section if no matching `- ` entry exists.
-pub fn resolve_or_add_fix(content: &str, message: &str, date: &str) -> String {
+pub fn resolve_or_add_fix(
+    content: &str,
+    message: &str,
+    date: &str,
+    target_project: Option<&str>,
+) -> String {
     let trimmed = message.trim();
     let open = parse_open_todos(content);
 
-    if let Some(matched) = open.iter().find(|todo| fix_matches_todo(trimmed, &todo.text)) {
-        return resolve_todo_at_line(content, matched.line_index, trimmed, date);
+    let matched = open.iter().find(|todo| {
+        let project_ok = match target_project {
+            Some(proj) => todo
+                .project
+                .as_deref()
+                .is_some_and(|p| p.eq_ignore_ascii_case(proj.trim())),
+            None => true,
+        };
+        project_ok && fix_matches_todo(trimmed, &todo.text)
+    });
+
+    if let Some(todo) = matched {
+        return resolve_todo_at_line(content, todo.line_index, trimmed, date);
     }
 
-    add_entry(content, EntryKind::Fix, trimmed, date)
+    add_entry_for_project(content, EntryKind::Fix, trimmed, date, target_project)
 }
 
-/// Update (or insert) the `Project:` header line and bump `Updated:` to `date`.
-/// Preserves all other header lines and the entire `Plan:` body byte-for-byte.
+/// Switch (or set) the active `Project:` header line and bump `Updated:` to `date`.
+///
+/// If switching to a different project while today's `[date]` block already has ungrouped
+/// entries without a `# ` project heading, those entries are preserved under `# <previous_project>`
+/// so entries from the previous project stay cleanly separated.
 pub fn update_project(content: &str, project: &str, date: &str) -> String {
     let eol = detect_eol(content);
     let had_trailing_newline = content.ends_with('\n') || content.is_empty();
     let mut lines = split_lines_lossless(content);
 
-    let header_end = find_plan_header(&lines).unwrap_or(lines.len());
-    let new_project_line = format!("Project: {}", project.trim());
+    let new_project = project.trim();
+    let prev_project = active_project_from_lines(&lines);
 
+    // If switching to a different project and today's block already has bare entries,
+    // label them with `# <prev_project>` before switching the active header.
+    if let Some(prev) = &prev_project {
+        if !prev.eq_ignore_ascii_case(new_project) {
+            if let Some(plan_idx) = find_plan_header(&lines) {
+                let mut first_body = plan_idx + 1;
+                while first_body < lines.len() && lines[first_body].trim().is_empty() {
+                    first_body += 1;
+                }
+                let target_header = format!("[{}]", date);
+                if first_body < lines.len() && lines[first_body].trim() == target_header {
+                    let date_end = find_date_section_end(&lines, first_body);
+                    let has_bare_entries = lines[first_body + 1..date_end]
+                        .iter()
+                        .any(|l| !l.trim().is_empty() && parse_project_header(l).is_none());
+                    let has_project_headers = lines[first_body + 1..date_end]
+                        .iter()
+                        .any(|l| parse_project_header(l).is_some());
+                    if has_bare_entries && !has_project_headers {
+                        lines.insert(first_body + 1, format!("# {}", prev));
+                    }
+                }
+            }
+        }
+    }
+
+    set_project_header(&mut lines, new_project);
+    update_updated_header(&mut lines, date);
+
+    join_lines_lossless(&lines, eol, had_trailing_newline)
+}
+
+/// Rename an existing project title across `plan.txt` (both the `Project:` header if it matches
+/// `old_name` and all `# <old_name>` subsection headers under `Plan:`), bumping `Updated:` to `date`.
+/// Returns `(updated_content, active_header_changed)`.
+pub fn rename_project(
+    content: &str,
+    old_name: &str,
+    new_name: &str,
+    date: &str,
+) -> (String, bool) {
+    let eol = detect_eol(content);
+    let had_trailing_newline = content.ends_with('\n') || content.is_empty();
+    let mut lines = split_lines_lossless(content);
+
+    let old_trimmed = old_name.trim();
+    let new_trimmed = new_name.trim();
+    let mut active_changed = false;
+
+    let header_end = find_plan_header(&lines).unwrap_or(lines.len());
     if let Some(idx) = find_header_field(&lines[..header_end], "project:") {
-        lines[idx] = new_project_line;
-    } else if let Some(updated_idx) = find_header_field(&lines[..header_end], "updated:") {
-        lines.insert(updated_idx, new_project_line);
-    } else {
-        let insert_at = last_non_blank_before(&lines, header_end);
-        lines.insert(insert_at, new_project_line);
+        if let Some(rest) = strip_prefix_ci(lines[idx].trim_start(), "project:") {
+            if rest.trim().eq_ignore_ascii_case(old_trimmed) {
+                lines[idx] = format!("Project: {}", new_trimmed);
+                active_changed = true;
+            }
+        }
+    }
+
+    if let Some(plan_idx) = find_plan_header(&lines) {
+        for line in &mut lines[plan_idx + 1..] {
+            if let Some(proj) = parse_project_header(line) {
+                if proj.eq_ignore_ascii_case(old_trimmed) {
+                    *line = format!("# {}", new_trimmed);
+                }
+            }
+        }
     }
 
     update_updated_header(&mut lines, date);
 
-    join_lines_lossless(&lines, eol, had_trailing_newline)
+    (
+        join_lines_lossless(&lines, eol, had_trailing_newline),
+        active_changed,
+    )
 }
 
 /// Parse `plan.txt` into a structured representation for `--json` output and tooling.
@@ -211,7 +361,6 @@ pub fn parse_document(content: &str) -> PlanDocument {
         }
 
         if let Some(rest) = strip_prefix_ci(trimmed, "login:") {
-            // Support combined finger-style header: `Login: user   Name: Full Name`
             if let Some(name_pos) = find_ci(rest, "name:") {
                 let user_part = rest[..name_pos].trim();
                 let name_part = rest[name_pos + "name:".len()..].trim();
@@ -245,7 +394,10 @@ pub fn parse_document(content: &str) -> PlanDocument {
         }
     }
 
+    let projects = list_projects_from_lines(&lines);
     let mut sections: Vec<PlanSection> = Vec::new();
+    let mut current_project: Option<String> = None;
+
     if let Some(start) = plan_idx {
         for line in &lines[start + 1..] {
             let trimmed = line.trim();
@@ -253,14 +405,19 @@ pub fn parse_document(content: &str) -> PlanDocument {
                 continue;
             }
             if let Some(date) = parse_date_header(trimmed) {
+                current_project = None;
                 sections.push(PlanSection {
                     date: date.to_string(),
                     entries: Vec::new(),
                 });
                 continue;
             }
+            if let Some(proj) = parse_project_header(trimmed) {
+                current_project = Some(proj.to_string());
+                continue;
+            }
 
-            let entry = parse_entry_line(trimmed);
+            let entry = parse_entry_line(trimmed, current_project.clone());
             if let Some(current) = sections.last_mut() {
                 current.entries.push(entry);
             } else {
@@ -276,6 +433,7 @@ pub fn parse_document(content: &str) -> PlanDocument {
         login,
         name,
         project,
+        projects,
         updated,
         sections,
     }
@@ -297,6 +455,7 @@ pub fn parse_open_todos(content: &str) -> Vec<OpenTodo> {
     }
 
     let mut current_date: Option<String> = None;
+    let mut current_project: Option<String> = None;
     let mut open = Vec::new();
 
     for (idx, line) in lines.iter().enumerate().skip(plan_idx + 1) {
@@ -306,6 +465,11 @@ pub fn parse_open_todos(content: &str) -> Vec<OpenTodo> {
         }
         if let Some(date) = parse_date_header(trimmed) {
             current_date = Some(date.to_string());
+            current_project = None;
+            continue;
+        }
+        if let Some(proj) = parse_project_header(trimmed) {
+            current_project = Some(proj.to_string());
             continue;
         }
         if let Some(rest) = trimmed.strip_prefix("- ") {
@@ -314,6 +478,7 @@ pub fn parse_open_todos(content: &str) -> Vec<OpenTodo> {
                 open.push(OpenTodo {
                     line_index: idx,
                     date: current_date.clone(),
+                    project: current_project.clone(),
                     text,
                 });
             }
@@ -321,6 +486,206 @@ pub fn parse_open_todos(content: &str) -> Vec<OpenTodo> {
     }
 
     open
+}
+
+fn insert_entry_into_project_subsection(
+    lines: &mut Vec<String>,
+    date_header_idx: usize,
+    project_name: &str,
+    fallback_existing_project: Option<&str>,
+    entry_line: String,
+) {
+    let mut date_end = find_date_section_end(lines, date_header_idx);
+
+    // If this date block has bare entries without any `# ` header yet, wrap them first.
+    let has_project_headers = lines[date_header_idx + 1..date_end]
+        .iter()
+        .any(|l| parse_project_header(l).is_some());
+    let has_non_blank = lines[date_header_idx + 1..date_end]
+        .iter()
+        .any(|l| !l.trim().is_empty());
+
+    if !has_project_headers && has_non_blank {
+        let label = fallback_existing_project.unwrap_or(project_name);
+        lines.insert(date_header_idx + 1, format!("# {}", label));
+        date_end += 1;
+    }
+
+    // Look for an existing `# <project_name>` header inside this date block.
+    let existing_proj_idx = (date_header_idx + 1..date_end).find(|&i| {
+        parse_project_header(&lines[i])
+            .is_some_and(|p| p.eq_ignore_ascii_case(project_name))
+    });
+
+    if let Some(proj_idx) = existing_proj_idx {
+        // Walk to end of this project subsection (next `# ` header or end of date block).
+        let mut sub_end = proj_idx + 1;
+        while sub_end < date_end && parse_project_header(&lines[sub_end]).is_none() {
+            sub_end += 1;
+        }
+        let mut insert_at = sub_end;
+        while insert_at > proj_idx + 1 && lines[insert_at - 1].trim().is_empty() {
+            insert_at -= 1;
+        }
+        lines.insert(insert_at, entry_line);
+        sort_entry_range(lines, proj_idx + 1, insert_at + 1);
+    } else {
+        // Insert a new `# <project_name>` subsection at the top of this date block.
+        let insert_at = date_header_idx + 1;
+        let has_other_content = lines[insert_at..date_end]
+            .iter()
+            .any(|l| !l.trim().is_empty());
+        let proj_header = format!("# {}", project_name);
+        if has_other_content {
+            lines.splice(
+                insert_at..insert_at,
+                [proj_header, entry_line, String::new()],
+            );
+        } else {
+            lines.splice(insert_at..insert_at, [proj_header, entry_line]);
+        }
+    }
+}
+
+/// Find the `[start, end)` line range of the entry block (between `[YYYY-MM-DD]` or `# <Project>`
+/// headers, excluding trailing blank lines) containing `line_index`.
+fn enclosing_entry_block(lines: &[String], line_index: usize) -> (usize, usize) {
+    let mut start = line_index;
+    while start > 0 {
+        let prev = &lines[start - 1];
+        if parse_date_header(prev).is_some()
+            || parse_project_header(prev).is_some()
+            || prev.trim().eq_ignore_ascii_case("plan:")
+        {
+            break;
+        }
+        start -= 1;
+    }
+
+    let mut end = line_index + 1;
+    while end < lines.len() {
+        let cur = &lines[end];
+        if parse_date_header(cur).is_some() || parse_project_header(cur).is_some() {
+            break;
+        }
+        end += 1;
+    }
+
+    // Trim leading/trailing blank lines inside the block bounds.
+    while start < end && lines[start].trim().is_empty() {
+        start += 1;
+    }
+    while end > start && lines[end - 1].trim().is_empty() {
+        end -= 1;
+    }
+
+    (start, end)
+}
+
+/// Stably sort logical entries in `lines[start..end]` by:
+/// `* ` (done) -> `+ ` (fix) -> `- ` (todo) -> freeform notes.
+/// Indented continuation lines remain attached to their preceding entry.
+fn sort_entry_range(lines: &mut [String], start: usize, end: usize) {
+    if start >= end {
+        return;
+    }
+
+    let mut groups: Vec<(u8, Vec<String>)> = Vec::new();
+    for line in &lines[start..end] {
+        let is_continuation =
+            !line.is_empty() && (line.starts_with(' ') || line.starts_with('\t')) && !groups.is_empty();
+        if is_continuation {
+            if let Some(last) = groups.last_mut() {
+                last.1.push(line.clone());
+            }
+            continue;
+        }
+
+        let rank = line_entry_kind(line).sort_rank();
+        groups.push((rank, vec![line.clone()]));
+    }
+
+    groups.sort_by_key(|(rank, _)| *rank);
+
+    let mut idx = start;
+    for (_, group_lines) in groups {
+        for line in group_lines {
+            lines[idx] = line;
+            idx += 1;
+        }
+    }
+}
+
+fn line_entry_kind(line: &str) -> EntryKind {
+    let trimmed = line.trim();
+    if trimmed.starts_with("* ") {
+        EntryKind::Done
+    } else if trimmed.starts_with("+ ") {
+        EntryKind::Fix
+    } else if trimmed.starts_with("- ") {
+        EntryKind::Todo
+    } else {
+        EntryKind::Note
+    }
+}
+
+fn find_date_section_end(lines: &[String], date_header_idx: usize) -> usize {
+    let mut scan = date_header_idx + 1;
+    while scan < lines.len() && parse_date_header(&lines[scan]).is_none() {
+        scan += 1;
+    }
+    scan
+}
+
+fn active_project_from_lines(lines: &[String]) -> Option<String> {
+    let header_end = find_plan_header(lines).unwrap_or(lines.len());
+    let idx = find_header_field(&lines[..header_end], "project:")?;
+    let rest = strip_prefix_ci(lines[idx].trim_start(), "project:")?;
+    let val = rest.trim();
+    if val.is_empty() {
+        None
+    } else {
+        Some(val.to_string())
+    }
+}
+
+fn list_projects_from_lines(lines: &[String]) -> Vec<String> {
+    let mut projects: Vec<String> = Vec::new();
+
+    let push_unique = |list: &mut Vec<String>, candidate: &str| {
+        let trimmed = candidate.trim();
+        if !trimmed.is_empty() && !list.iter().any(|p| p.eq_ignore_ascii_case(trimmed)) {
+            list.push(trimmed.to_string());
+        }
+    };
+
+    if let Some(active) = active_project_from_lines(lines) {
+        push_unique(&mut projects, &active);
+    }
+
+    if let Some(plan_idx) = find_plan_header(lines) {
+        for line in &lines[plan_idx + 1..] {
+            if let Some(proj) = parse_project_header(line) {
+                push_unique(&mut projects, proj);
+            }
+        }
+    }
+
+    projects
+}
+
+fn set_project_header(lines: &mut Vec<String>, project: &str) {
+    let header_end = find_plan_header(lines).unwrap_or(lines.len());
+    let new_project_line = format!("Project: {}", project.trim());
+
+    if let Some(idx) = find_header_field(&lines[..header_end], "project:") {
+        lines[idx] = new_project_line;
+    } else if let Some(updated_idx) = find_header_field(&lines[..header_end], "updated:") {
+        lines.insert(updated_idx, new_project_line);
+    } else {
+        let insert_at = last_non_blank_before(lines, header_end);
+        lines.insert(insert_at, new_project_line);
+    }
 }
 
 fn fix_matches_todo(fix_text: &str, todo_text: &str) -> bool {
@@ -339,27 +704,42 @@ fn is_resolved(todo_text: &str, resolved_items: &[String]) -> bool {
         .any(|fix| fix_matches_todo(fix, todo_text))
 }
 
-fn parse_entry_line(trimmed: &str) -> PlanEntry {
+fn parse_entry_line(trimmed: &str, project: Option<String>) -> PlanEntry {
     if let Some(rest) = trimmed.strip_prefix("* ") {
         PlanEntry {
             kind: EntryKind::Done,
             text: rest.trim().to_string(),
+            project,
         }
     } else if let Some(rest) = trimmed.strip_prefix("- ") {
         PlanEntry {
             kind: EntryKind::Todo,
             text: rest.trim().to_string(),
+            project,
         }
     } else if let Some(rest) = trimmed.strip_prefix("+ ") {
         PlanEntry {
             kind: EntryKind::Fix,
             text: rest.trim().to_string(),
+            project,
         }
     } else {
         PlanEntry {
             kind: EntryKind::Note,
             text: trimmed.to_string(),
+            project,
         }
+    }
+}
+
+pub fn parse_project_header(line: &str) -> Option<&str> {
+    let trimmed = line.trim();
+    let rest = trimmed.strip_prefix("# ")?;
+    let name = rest.trim();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name)
     }
 }
 
@@ -456,7 +836,10 @@ fn split_lines_lossless(content: &str) -> Vec<String> {
     if content.is_empty() {
         return Vec::new();
     }
-    let trimmed = content.strip_suffix("\r\n").or_else(|| content.strip_suffix('\n')).unwrap_or(content);
+    let trimmed = content
+        .strip_suffix("\r\n")
+        .or_else(|| content.strip_suffix('\n'))
+        .unwrap_or(content);
     trimmed
         .split('\n')
         .map(|l| l.strip_suffix('\r').unwrap_or(l).to_string())
@@ -488,11 +871,17 @@ Plan:
 ";
 
     #[test]
-    fn appends_to_existing_date_section() {
-        let updated = add_entry(
+    fn sorts_entries_done_then_fix_then_todo_stably() {
+        let step1 = add_entry(
             SAMPLE_PLAN,
             EntryKind::Done,
             "Verified power supply rails.",
+            "2026-12-15",
+        );
+        let step2 = add_entry(
+            &step1,
+            EntryKind::Fix,
+            "Fixed UART ground loop.",
             "2026-12-15",
         );
 
@@ -504,11 +893,12 @@ Updated: 2026-12-15
 Plan:
 [2026-12-15]
 * Initialized hardware bench.
+* Verified power supply rails.
++ Fixed UART ground loop.
 - Flash OS onto Pi 5 and test latency.
 - Wire /plan.txt into terminal view.
-* Verified power supply rails.
 ";
-        assert_eq!(updated, expected);
+        assert_eq!(step2, expected);
     }
 
     #[test]
@@ -538,7 +928,7 @@ Plan:
     }
 
     #[test]
-    fn preserves_login_name_and_older_entries_byte_for_byte() {
+    fn preserves_login_name_indented_notes_and_older_entries_byte_for_byte() {
         let hand_edited = "\
 Login: alice                           Name: Alice (Custom   Spacing)
 Location: Workshop #2
@@ -549,15 +939,25 @@ Plan:
 [2026-12-10]
 * Completed chassis cut.
   Indented hand-written note about torque specs.
+- Check servo current draw.
 
 [2026-12-09]
 - Calibrate IMU drift.
 ";
 
-        let after_same_day = add_entry(hand_edited, EntryKind::Fix, "Calibrate IMU drift.", "2026-12-10");
-        assert!(after_same_day.contains("Login: alice                           Name: Alice (Custom   Spacing)\n"));
+        let after_same_day = add_entry(
+            hand_edited,
+            EntryKind::Fix,
+            "Patched motor controller.",
+            "2026-12-10",
+        );
+        assert!(after_same_day.contains(
+            "Login: alice                           Name: Alice (Custom   Spacing)\n"
+        ));
         assert!(after_same_day.contains("Location: Workshop #2\n"));
-        assert!(after_same_day.contains("  Indented hand-written note about torque specs.\n+ Calibrate IMU drift.\n\n[2026-12-09]\n- Calibrate IMU drift.\n"));
+        assert!(after_same_day.contains(
+            "* Completed chassis cut.\n  Indented hand-written note about torque specs.\n+ Patched motor controller.\n- Check servo current draw.\n\n[2026-12-09]\n- Calibrate IMU drift.\n"
+        ));
 
         let after_new_day = add_entry(&after_same_day, EntryKind::Done, "Field test.", "2026-12-15");
         assert!(after_new_day.contains("Updated: 2026-12-15\n"));
@@ -566,54 +966,70 @@ Plan:
     }
 
     #[test]
-    fn updates_project_and_updated_headers() {
-        let updated = update_project(SAMPLE_PLAN, "Gutter Rover v2", "2026-12-18");
+    fn updates_project_and_wraps_same_day_bare_entries_when_switching() {
+        let switched = update_project(SAMPLE_PLAN, "dotplan", "2026-12-15");
+        let after_done = add_entry(&switched, EntryKind::Done, "Added sorting.", "2026-12-15");
 
         let expected = "\
 Login: alice                           Name: Alice (Lab)
-Project: Gutter Rover v2
-Updated: 2026-12-18
+Project: dotplan
+Updated: 2026-12-15
 
 Plan:
 [2026-12-15]
+# dotplan
+* Added sorting.
+
+# Bench Computer v1
 * Initialized hardware bench.
 - Flash OS onto Pi 5 and test latency.
 - Wire /plan.txt into terminal view.
 ";
-        assert_eq!(updated, expected);
-    }
-
-    #[test]
-    fn parses_open_todos_and_excludes_resolved_items() {
-        let with_fix = add_entry(
-            SAMPLE_PLAN,
-            EntryKind::Fix,
-            "Flash OS onto Pi 5 and test latency. — measured 42ms",
-            "2026-12-16",
+        assert_eq!(after_done, expected);
+        assert_eq!(
+            list_projects(&after_done),
+            vec!["dotplan".to_string(), "Bench Computer v1".to_string()]
         );
-
-        let todos = parse_open_todos(&with_fix);
-        assert_eq!(todos.len(), 1);
-        assert_eq!(todos[0].date.as_deref(), Some("2026-12-15"));
-        assert_eq!(todos[0].text, "Wire /plan.txt into terminal view.");
     }
 
     #[test]
-    fn parses_structured_document_for_json() {
-        let doc = parse_document(SAMPLE_PLAN);
-        assert_eq!(doc.login.as_deref(), Some("alice"));
-        assert_eq!(doc.name.as_deref(), Some("Alice (Lab)"));
-        assert_eq!(doc.project.as_deref(), Some("Bench Computer v1"));
-        assert_eq!(doc.updated.as_deref(), Some("2026-12-15"));
-        assert_eq!(doc.sections.len(), 1);
-        assert_eq!(doc.sections[0].date, "2026-12-15");
-        assert_eq!(doc.sections[0].entries.len(), 3);
-        assert_eq!(doc.sections[0].entries[0].kind, EntryKind::Done);
-        assert_eq!(doc.sections[0].entries[1].kind, EntryKind::Todo);
+    fn renames_project_in_header_and_all_subsections() {
+        let multi = "\
+Login: alice                           Name: Alice (Lab)
+Project: Bench Computer v1
+Updated: 2026-12-15
+
+Plan:
+[2026-12-15]
+# Bench Computer v1
+* Initialized hardware bench.
+
+# dotplan
+* Shipped v0.1.0.
+
+[2026-12-14]
+# Bench Computer v1
+- Order power supply.
+";
+
+        let (renamed, active_changed) =
+            rename_project(multi, "Bench Computer v1", "Bench Computer v2", "2026-12-16");
+        assert!(active_changed);
+        assert!(renamed.contains("Project: Bench Computer v2\nUpdated: 2026-12-16\n"));
+        assert_eq!(renamed.matches("# Bench Computer v2").count(), 2);
+        assert!(!renamed.contains("Bench Computer v1"));
+        assert!(renamed.contains("# dotplan\n"));
+
+        // Renaming a non-active project leaves Project: header untouched.
+        let (renamed_other, active_changed_other) =
+            rename_project(&renamed, "dotplan", "dotplan CLI", "2026-12-16");
+        assert!(!active_changed_other);
+        assert!(renamed_other.contains("Project: Bench Computer v2\n"));
+        assert!(renamed_other.contains("# dotplan CLI\n"));
     }
 
     #[test]
-    fn resolves_todo_in_place_without_duplicating() {
+    fn resolves_todo_in_place_and_bubbles_fix_above_remaining_todos() {
         let open = parse_open_todos(SAMPLE_PLAN);
         assert_eq!(open.len(), 2);
 
@@ -632,8 +1048,8 @@ Updated: 2026-12-16
 Plan:
 [2026-12-15]
 * Initialized hardware bench.
-- Flash OS onto Pi 5 and test latency.
 + Wire /plan.txt into terminal view. — built in Rust
+- Flash OS onto Pi 5 and test latency.
 ";
         assert_eq!(updated, expected);
     }
@@ -644,16 +1060,49 @@ Plan:
             SAMPLE_PLAN,
             "Flash OS onto Pi 5 and test latency. — 42ms",
             "2026-12-16",
+            None,
         );
-        assert!(replaced.contains("+ Flash OS onto Pi 5 and test latency. — 42ms\n"));
-        assert!(!replaced.contains("- Flash OS onto Pi 5 and test latency.\n"));
+        assert!(replaced.contains(
+            "* Initialized hardware bench.\n+ Flash OS onto Pi 5 and test latency. — 42ms\n- Wire /plan.txt into terminal view.\n"
+        ));
 
         let standalone = resolve_or_add_fix(
             SAMPLE_PLAN,
             "Fixed unrelated serial cable",
             "2026-12-16",
+            None,
         );
         assert!(standalone.contains("[2026-12-16]\n+ Fixed unrelated serial cable\n\n[2026-12-15]\n"));
+    }
+
+    #[test]
+    fn parses_open_todos_and_excludes_resolved_items() {
+        let with_fix = add_entry(
+            SAMPLE_PLAN,
+            EntryKind::Fix,
+            "Flash OS onto Pi 5 and test latency. — measured 42ms",
+            "2026-12-16",
+        );
+
+        let todos = parse_open_todos(&with_fix);
+        assert_eq!(todos.len(), 1);
+        assert_eq!(todos[0].date.as_deref(), Some("2026-12-15"));
+        assert_eq!(todos[0].text, "Wire /plan.txt into terminal view.");
+    }
+
+    #[test]
+    fn parses_structured_document_with_projects_for_json() {
+        let doc = parse_document(SAMPLE_PLAN);
+        assert_eq!(doc.login.as_deref(), Some("alice"));
+        assert_eq!(doc.name.as_deref(), Some("Alice (Lab)"));
+        assert_eq!(doc.project.as_deref(), Some("Bench Computer v1"));
+        assert_eq!(doc.projects, vec!["Bench Computer v1".to_string()]);
+        assert_eq!(doc.updated.as_deref(), Some("2026-12-15"));
+        assert_eq!(doc.sections.len(), 1);
+        assert_eq!(doc.sections[0].date, "2026-12-15");
+        assert_eq!(doc.sections[0].entries.len(), 3);
+        assert_eq!(doc.sections[0].entries[0].kind, EntryKind::Done);
+        assert_eq!(doc.sections[0].entries[1].kind, EntryKind::Todo);
     }
 
     #[test]

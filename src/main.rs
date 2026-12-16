@@ -9,8 +9,9 @@ use clap::{Args, Parser, Subcommand};
 use config::{absolutize, default_config_path, expand_tilde, Config, DEFAULT_COMMIT_PREFIX};
 use dialoguer::{Input, Select};
 use plan::{
-    add_entry, parse_document, parse_open_todos, resolve_or_add_fix, resolve_todo_at_line,
-    scaffold_plan, update_project, EntryKind,
+    active_project, add_entry_for_project, list_projects, parse_document, parse_open_todos,
+    rename_project, resolve_or_add_fix, resolve_todo_at_line, scaffold_plan, update_project,
+    EntryKind,
 };
 use std::fs;
 use std::io::{self, IsTerminal, Write};
@@ -48,10 +49,10 @@ enum Commands {
     /// Append an open / broken / next-up item (- ) under today's date
     Todo(EntryArgs),
 
-    /// Append a resolved item (+ ) under today's date (interactive picker if message omitted)
+    /// Resolve an open item (+ ) in place, or log a standalone fix
     Fix(FixArgs),
 
-    /// Update the active Project: header (and optional status_file)
+    /// Switch, create, list, or rename projects (interactive picker if no args)
     Project(ProjectArgs),
 
     /// Open plan.txt in $EDITOR (fallback: vi)
@@ -99,6 +100,10 @@ struct EntryArgs {
     /// Entry message text
     message: String,
 
+    /// Write this entry under a specific project instead of the active Project: header
+    #[arg(short = 'P', long)]
+    project: Option<String>,
+
     /// Immediately commit and push plan.txt via git
     #[arg(short = 'p', long)]
     push: bool,
@@ -109,6 +114,10 @@ struct FixArgs {
     /// Resolved item text (omit to choose interactively from open `- ` items)
     message: Option<String>,
 
+    /// Target a specific project when matching/logging the fix
+    #[arg(short = 'P', long)]
+    project: Option<String>,
+
     /// Immediately commit and push plan.txt via git
     #[arg(short = 'p', long)]
     push: bool,
@@ -116,8 +125,20 @@ struct FixArgs {
 
 #[derive(Debug, Args)]
 struct ProjectArgs {
-    /// Active project name
-    name: String,
+    /// Project name to switch to or create (omit to choose interactively)
+    name: Option<String>,
+
+    /// Rename an existing project title to this new name
+    #[arg(long)]
+    rename: Option<String>,
+
+    /// Existing project title to rename (defaults to the active project; used with --rename)
+    #[arg(long)]
+    from: Option<String>,
+
+    /// List all known projects in plan.txt
+    #[arg(long)]
+    list: bool,
 
     /// Immediately commit and push plan.txt via git
     #[arg(short = 'p', long)]
@@ -163,6 +184,7 @@ fn run() -> Result<()> {
                     plan_override,
                     EntryKind::Done,
                     &args.message,
+                    args.project.as_deref(),
                     args.push,
                 ),
                 Commands::Todo(args) => cmd_add_entry(
@@ -170,6 +192,7 @@ fn run() -> Result<()> {
                     plan_override,
                     EntryKind::Todo,
                     &args.message,
+                    args.project.as_deref(),
                     args.push,
                 ),
                 Commands::Fix(args) => cmd_fix(&config_path, plan_override, args),
@@ -379,11 +402,31 @@ fn write_plan(plan_path: &Path, content: &str) -> Result<()> {
         .with_context(|| format!("failed to write plan file at {}", plan_path.display()))
 }
 
+fn write_status_file(cfg: &Config, project_name: &str) -> Result<()> {
+    if let Some(status_path) = &cfg.status_file {
+        if let Some(parent) = status_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).with_context(|| {
+                    format!(
+                        "failed to create directory for status_file {}",
+                        parent.display()
+                    )
+                })?;
+            }
+        }
+        fs::write(status_path, format!("NOW: {}\n", project_name)).with_context(|| {
+            format!("failed to write status file at {}", status_path.display())
+        })?;
+    }
+    Ok(())
+}
+
 fn cmd_add_entry(
     config_path: &Path,
     plan_override: Option<PathBuf>,
     kind: EntryKind,
     message: &str,
+    target_project: Option<&str>,
     push: bool,
 ) -> Result<()> {
     let trimmed = message.trim();
@@ -394,7 +437,7 @@ fn cmd_add_entry(
     let cfg = load_effective_config(config_path, plan_override)?;
     let existing = read_plan(&cfg.plan_path)?;
     let today = today_iso();
-    let updated = add_entry(&existing, kind, trimmed, &today);
+    let updated = add_entry_for_project(&existing, kind, trimmed, &today, target_project);
     write_plan(&cfg.plan_path, &updated)?;
 
     println!("{}{}", kind.prefix(), trimmed);
@@ -421,7 +464,7 @@ fn cmd_fix(
         let cfg = load_effective_config(config_path, plan_override)?;
         let existing = read_plan(&cfg.plan_path)?;
         let today = today_iso();
-        let updated = resolve_or_add_fix(&existing, trimmed, &today);
+        let updated = resolve_or_add_fix(&existing, trimmed, &today, args.project.as_deref());
         write_plan(&cfg.plan_path, &updated)?;
         println!("+ {}", trimmed);
 
@@ -440,7 +483,15 @@ fn cmd_fix(
 
     let cfg = load_effective_config(config_path, plan_override)?;
     let existing = read_plan(&cfg.plan_path)?;
-    let open = parse_open_todos(&existing);
+    let mut open = parse_open_todos(&existing);
+
+    if let Some(proj_filter) = args.project.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        open.retain(|item| {
+            item.project
+                .as_deref()
+                .is_some_and(|p| p.eq_ignore_ascii_case(proj_filter))
+        });
+    }
 
     if open.is_empty() {
         return Err(anyhow!(
@@ -451,9 +502,11 @@ fn cmd_fix(
 
     let labels: Vec<String> = open
         .iter()
-        .map(|item| match &item.date {
-            Some(date) => format!("[{}] {}", date, item.text),
-            None => item.text.clone(),
+        .map(|item| match (&item.date, &item.project) {
+            (Some(date), Some(proj)) => format!("[{} · {}] {}", date, proj, item.text),
+            (Some(date), None) => format!("[{}] {}", date, item.text),
+            (None, Some(proj)) => format!("[{}] {}", proj, item.text),
+            (None, None) => item.text.clone(),
         })
         .collect();
 
@@ -495,33 +548,163 @@ fn cmd_project(
     plan_override: Option<PathBuf>,
     args: ProjectArgs,
 ) -> Result<()> {
-    let trimmed = args.name.trim();
-    if trimmed.is_empty() {
-        return Err(anyhow!("project name cannot be empty"));
-    }
-
     let cfg = load_effective_config(config_path, plan_override)?;
     let existing = read_plan(&cfg.plan_path)?;
     let today = today_iso();
-    let updated = update_project(&existing, trimmed, &today);
-    write_plan(&cfg.plan_path, &updated)?;
 
-    println!("Project: {}", trimmed);
-
-    if let Some(status_path) = &cfg.status_file {
-        if let Some(parent) = status_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent).with_context(|| {
-                    format!(
-                        "failed to create directory for status_file {}",
-                        parent.display()
-                    )
-                })?;
+    if args.list {
+        let projects = list_projects(&existing);
+        let active = active_project(&existing);
+        if projects.is_empty() {
+            println!("(no projects defined)");
+        } else {
+            for proj in projects {
+                let is_active = active
+                    .as_deref()
+                    .is_some_and(|a| a.eq_ignore_ascii_case(&proj));
+                if is_active {
+                    println!("* {}", proj);
+                } else {
+                    println!("  {}", proj);
+                }
             }
         }
-        fs::write(status_path, format!("NOW: {}\n", trimmed)).with_context(|| {
-            format!("failed to write status file at {}", status_path.display())
-        })?;
+        return Ok(());
+    }
+
+    if let Some(new_title) = args.rename {
+        let new_trimmed = new_title.trim();
+        if new_trimmed.is_empty() {
+            return Err(anyhow!("new project title cannot be empty"));
+        }
+
+        let old_title = match args.from {
+            Some(from) if !from.trim().is_empty() => from.trim().to_string(),
+            _ => active_project(&existing).ok_or_else(|| {
+                anyhow!("no active Project: header found; pass --from \"<old title>\" explicitly")
+            })?,
+        };
+
+        let (updated, active_changed) = rename_project(&existing, &old_title, new_trimmed, &today);
+        write_plan(&cfg.plan_path, &updated)?;
+        if active_changed {
+            write_status_file(&cfg, new_trimmed)?;
+        }
+        println!("Renamed project: {} -> {}", old_title, new_trimmed);
+
+        if args.push {
+            let res = git::push_plan(&cfg.plan_path, &cfg.commit_prefix, &today, None)?;
+            println!("Pushed ({})", res.commit_message);
+        }
+        return Ok(());
+    }
+
+    if let Some(name) = args.name {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(anyhow!("project name cannot be empty"));
+        }
+
+        let updated = update_project(&existing, trimmed, &today);
+        write_plan(&cfg.plan_path, &updated)?;
+        write_status_file(&cfg, trimmed)?;
+        println!("Project: {}", trimmed);
+
+        if args.push {
+            let res = git::push_plan(&cfg.plan_path, &cfg.commit_prefix, &today, None)?;
+            println!("Pushed ({})", res.commit_message);
+        }
+        return Ok(());
+    }
+
+    // Interactive picker when `dotplan project` is called with no arguments.
+    if !io::stdin().is_terminal() {
+        return Err(anyhow!(
+            "stdin is not a TTY; pass explicit arguments:\n  dotplan project \"<name>\"\n  dotplan project --rename \"<new>\" [--from \"<old>\"]\n  dotplan project --list"
+        ));
+    }
+
+    let projects = list_projects(&existing);
+    let active = active_project(&existing);
+
+    let mut items: Vec<String> = projects
+        .iter()
+        .map(|p| {
+            let is_active = active
+                .as_deref()
+                .is_some_and(|a| a.eq_ignore_ascii_case(p));
+            if is_active {
+                format!("{} (active)", p)
+            } else {
+                p.clone()
+            }
+        })
+        .collect();
+
+    let new_idx = items.len();
+    items.push("+ New project...".to_string());
+
+    let rename_idx = if !projects.is_empty() {
+        let idx = items.len();
+        items.push("Rename a project...".to_string());
+        Some(idx)
+    } else {
+        None
+    };
+
+    let selection = Select::new()
+        .with_prompt("Select active project (or create / rename)")
+        .items(&items)
+        .default(0)
+        .interact()
+        .context("failed to read project selection")?;
+
+    if selection == new_idx {
+        let entered: String = Input::new()
+            .with_prompt("New project title")
+            .interact_text()
+            .context("failed to read new project title")?;
+        let trimmed = entered.trim();
+        if trimmed.is_empty() {
+            return Err(anyhow!("project name cannot be empty"));
+        }
+        let updated = update_project(&existing, trimmed, &today);
+        write_plan(&cfg.plan_path, &updated)?;
+        write_status_file(&cfg, trimmed)?;
+        println!("Project: {}", trimmed);
+    } else if rename_idx == Some(selection) {
+        let target_idx = if projects.len() == 1 {
+            0
+        } else {
+            Select::new()
+                .with_prompt("Select project to rename")
+                .items(&projects)
+                .default(0)
+                .interact()
+                .context("failed to read project to rename")?
+        };
+        let old_title = &projects[target_idx];
+        let entered: String = Input::new()
+            .with_prompt(format!("New title for '{}'", old_title))
+            .default(old_title.clone())
+            .interact_text()
+            .context("failed to read new project title")?;
+        let new_trimmed = entered.trim();
+        if new_trimmed.is_empty() {
+            return Err(anyhow!("new project title cannot be empty"));
+        }
+        let (updated, active_changed) = rename_project(&existing, old_title, new_trimmed, &today);
+        write_plan(&cfg.plan_path, &updated)?;
+        if active_changed {
+            write_status_file(&cfg, new_trimmed)?;
+        }
+        println!("Renamed project: {} -> {}", old_title, new_trimmed);
+    } else {
+        let chosen = &projects[selection];
+        let updated = update_project(&existing, chosen, &today);
+        write_plan(&cfg.plan_path, &updated)?;
+        write_status_file(&cfg, chosen)?;
+        println!("Project: {}", chosen);
     }
 
     if args.push {
@@ -561,7 +744,11 @@ fn cmd_edit(config_path: &Path, plan_override: Option<PathBuf>) -> Result<()> {
         .with_context(|| format!("failed to launch editor `{}`", editor_raw))?;
 
     if !status.success() {
-        return Err(anyhow!("editor `{}` exited with status {}", editor_raw, status));
+        return Err(anyhow!(
+            "editor `{}` exited with status {}",
+            editor_raw,
+            status
+        ));
     }
 
     Ok(())
@@ -608,12 +795,10 @@ fn cmd_serve(
     mut args: server::ServeArgs,
 ) -> Result<()> {
     if args.source.is_none() {
-        let config_path = resolve_config_path(explicit_config).context(
-            "no --source provided and could not resolve config path",
-        )?;
-        let cfg = load_effective_config(&config_path, plan_override).context(
-            "no --source provided and could not load plan_path from config",
-        )?;
+        let config_path = resolve_config_path(explicit_config)
+            .context("no --source provided and could not resolve config path")?;
+        let cfg = load_effective_config(&config_path, plan_override)
+            .context("no --source provided and could not load plan_path from config")?;
         args.source = Some(cfg.plan_path.to_string_lossy().into_owned());
     }
 
