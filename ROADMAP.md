@@ -12,13 +12,11 @@ Living roadmap for upcoming releases, ideas, and open-source milestones.
 
 ---
 
-## Up Next — Open-Source Website & Agent Onboarding
+## Open-Source Website & Agent Onboarding (`dotplan.sh`)
 
-The immediate priority is making `dotplan` effortless for anyone (human or AI coding agent) to discover, install, and deploy in under five minutes.
-
-- [ ] **Standalone Docs & Landing Site:** Minimal, fast static website explaining the Carmack `.plan` philosophy, featuring a live `ssh` demo command, 5-minute quickstart, and link to GitHub.
-- [ ] **One-Liner Installer (`install.sh`):** Cross-platform shell installer (`curl -fsSL https://<domain>/install.sh | sh`) that detects OS/arch, verifies the SHA256 checksum from GitHub Releases, and installs `dotplan` into `~/.local/bin`.
-- [ ] **Agent-Ready `/llms.txt`:** Host a concise, deterministic `/llms.txt` (synced with `AGENTS.md`) plus a copy-pasteable 1-line prompt so users can point any coding agent (Claude Code, Codex, Cursor, Antigravity, etc.) at a single URL to install, configure, and deploy `dotplan` end-to-end.
+- [x] **Standalone Docs & Landing Site:** Minimal, fast static Astro site ([dotplan-site](https://github.com/iJustinCabral/dotplan-site)) explaining the Carmack `.plan` philosophy, featuring a live `ssh` demo command, side-by-side workflow preview, and 5-minute quickstart.
+- [x] **One-Liner Installer (`install.sh`):** Cross-platform shell installer (`curl -fsSL https://dotplan.sh/install.sh | sh`) that detects OS/arch, verifies the SHA256 checksum from GitHub Releases, and installs `dotplan` into `~/.local/bin`.
+- [x] **Agent-Ready `/llms.txt`:** Deterministic `https://dotplan.sh/llms.txt` plus a copy-pasteable 1-line prompt so any coding agent can install, configure, and deploy `dotplan` end-to-end.
 
 ---
 

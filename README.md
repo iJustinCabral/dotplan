@@ -2,6 +2,8 @@
 
 A single-binary, zero-C-dependency Rust CLI and read-only SSH server for Carmack-style plain-text `.plan` files.
 
+**Website & docs:** [dotplan.sh](https://dotplan.sh) · **Agent runbook:** [dotplan.sh/llms.txt](https://dotplan.sh/llms.txt)
+
 - **Plain text is the source of truth:** No database, no hidden sidecars. Hand-editing `plan.txt` always works.
 - **Low-friction local authoring:** Append completed (`*`), open (`-`), and resolved (`+`) entries, switch active projects, and push updates via `git` in one command.
 - **Built-in read-only SSH server:** Serve `plan.txt` over SSH—raw plain text for `ssh -T` pipes/scripts, or a minimal scrollable `ratatui` TUI for interactive terminals.
@@ -9,8 +11,16 @@ A single-binary, zero-C-dependency Rust CLI and read-only SSH server for Carmack
 
 ## Install
 
+One-liner (Linux x86_64/ARM64 & macOS, verifies SHA256):
+
 ```bash
-cargo install --path .
+curl -fsSL https://dotplan.sh/install.sh | sh
+```
+
+Or build from source with Cargo:
+
+```bash
+cargo install --git https://github.com/iJustinCabral/dotplan
 ```
 
 ## Quick Start
