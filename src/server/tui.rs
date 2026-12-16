@@ -205,18 +205,16 @@ impl PlanTui {
 
     fn handle_help_bytes(&mut self, data: &[u8]) -> Result<TuiOutcome> {
         let action = parse_input(data);
-        match action {
-            InputAction::Quit => Ok(TuiOutcome::Quit(self.leave())),
-            InputAction::ToggleHelp | InputAction::Escape => {
-                self.mode = ViewMode::Normal;
-                Ok(TuiOutcome::Redraw(self.render()?))
-            }
-            _ if matches!(data, b" " | b"\r" | b"\n") => {
-                self.mode = ViewMode::Normal;
-                Ok(TuiOutcome::Redraw(self.render()?))
-            }
-            _ => Ok(TuiOutcome::Ignored),
+        if matches!(action, InputAction::Quit) {
+            return Ok(TuiOutcome::Quit(self.leave()));
         }
+        if matches!(action, InputAction::ToggleHelp | InputAction::Escape)
+            || matches!(data, b" " | b"\r" | b"\n")
+        {
+            self.mode = ViewMode::Normal;
+            return Ok(TuiOutcome::Redraw(self.render()?));
+        }
+        Ok(TuiOutcome::Ignored)
     }
 
     fn handle_normal_bytes(&mut self, data: &[u8]) -> Result<TuiOutcome> {
@@ -357,10 +355,7 @@ impl PlanTui {
     fn scroll_to_line(&mut self, raw_line_idx: usize) {
         let w = (self.width as usize).max(1);
         let mut visual_row = 0usize;
-        for (idx, line) in self.content.lines().enumerate() {
-            if idx == raw_line_idx {
-                break;
-            }
+        for line in self.content.lines().take(raw_line_idx) {
             let len = line.chars().count();
             visual_row += if len == 0 { 1 } else { len.div_ceil(w) };
         }
@@ -520,8 +515,8 @@ impl PlanTui {
 }
 
 fn render_help_overlay(frame: &mut ratatui::Frame<'_>, area: Rect) {
-    let popup_w = 50u16.min(area.width.saturating_sub(2)).max(20);
-    let popup_h = 13u16.min(area.height.saturating_sub(2)).max(6);
+    let popup_w = area.width.saturating_sub(2).clamp(20, 50);
+    let popup_h = area.height.saturating_sub(2).clamp(6, 13);
     let x = area.x + area.width.saturating_sub(popup_w) / 2;
     let y = area.y + area.height.saturating_sub(popup_h) / 2;
     let rect = Rect::new(x, y, popup_w, popup_h);
