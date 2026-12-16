@@ -37,9 +37,9 @@ Living roadmap for upcoming releases, ideas, and open-source milestones.
 - [ ] **Post-Quantum SSH Key Exchange:** Upgrade `russh` (`0.54+`) to advertise `mlkem768x25519-sha256` and silence OpenSSH's post-quantum KEX warning on modern clients.
 - [ ] **Multi-User `.plans/` Mode:** Allow `--source` to point at a `.plans/` directory (or index manifest) so teams and small studios can host `ssh alice@plan.example.com`, `ssh bob@plan.example.com`, and a merged team/studio view from a single binary.
 - [ ] **Package Managers & Containers:**
-  - Publish to `crates.io` (`cargo install dotplan`).
-  - Homebrew formula/tap (`brew install dotplan`).
-  - Automated multi-arch container images on GHCR (`ghcr.io/<owner>/dotplan`).
+  - [x] Homebrew tap (`brew install iJustinCabral/tap/dotplan` via [homebrew-tap](https://github.com/iJustinCabral/homebrew-tap)).
+  - [ ] Publish to `crates.io` (`cargo install dotplan`).
+  - [ ] Automated multi-arch container images on GHCR (`ghcr.io/<owner>/dotplan`).
 - [x] **Community Stats & Opt-In `.plan` Directory (`dotplan.sh`):**
   - **Privacy-respecting install counts:** Pulls public GitHub Release `.tar.gz` download counts and stars into the `dotplan.sh` telemetry strip (build-time + cached client refresh) with zero phone-home telemetry in the binary.
   - **Opt-in live `.plan` directory ("finger ring"):** Backed by `public/directory.json` on `dotplan.sh` (also served at `https://dotplan.sh/directory.json`) with one-click PR onboarding for builders running `dotplan serve`.

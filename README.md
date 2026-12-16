@@ -11,7 +11,13 @@ A single-binary, zero-C-dependency Rust CLI and read-only SSH server for Carmack
 
 ## Install
 
-One-liner (Linux x86_64/ARM64 & macOS, verifies SHA256):
+Homebrew (macOS & Linux):
+
+```bash
+brew install iJustinCabral/tap/dotplan
+```
+
+One-liner shell script (Linux x86_64/ARM64 & macOS, verifies SHA256):
 
 ```bash
 curl -fsSL https://dotplan.sh/install.sh | sh

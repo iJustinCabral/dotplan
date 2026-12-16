@@ -124,3 +124,94 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: dist/*
+
+  update-homebrew:
+    needs: [release-linux, release-macos]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check Homebrew tap token
+        id: check
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          if [ -n "$TAP_TOKEN" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "HOMEBREW_TAP_TOKEN secret not set; skipping automatic Homebrew tap update."
+          fi
+
+      - name: Download release checksums
+        if: steps.check.outputs.enabled == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Checkout homebrew-tap
+        if: steps.check.outputs.enabled == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: iJustinCabral/homebrew-tap
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: tap
+
+      - name: Update Formula/dotplan.rb and push
+        if: steps.check.outputs.enabled == 'true'
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          SHA_MAC_ARM=$(awk '{print $1}' dist/dotplan-macos-aarch64.tar.gz.sha256)
+          SHA_MAC_X64=$(awk '{print $1}' dist/dotplan-macos-x86_64.tar.gz.sha256)
+          SHA_LIN_ARM=$(awk '{print $1}' dist/dotplan-linux-aarch64.tar.gz.sha256)
+          SHA_LIN_X64=$(awk '{print $1}' dist/dotplan-linux-x86_64.tar.gz.sha256)
+
+          cat > tap/Formula/dotplan.rb <<EOF
+          class Dotplan < Formula
+            desc "Plain-text Carmack-style .plan CLI and read-only SSH server"
+            homepage "https://dotplan.sh"
+            version "${VERSION}"
+            license "MIT"
+
+            on_macos do
+              on_arm do
+                url "https://github.com/iJustinCabral/dotplan/releases/download/v#{version}/dotplan-macos-aarch64.tar.gz"
+                sha256 "${SHA_MAC_ARM}"
+              end
+
+              on_intel do
+                url "https://github.com/iJustinCabral/dotplan/releases/download/v#{version}/dotplan-macos-x86_64.tar.gz"
+                sha256 "${SHA_MAC_X64}"
+              end
+            end
+
+            on_linux do
+              on_arm do
+                url "https://github.com/iJustinCabral/dotplan/releases/download/v#{version}/dotplan-linux-aarch64.tar.gz"
+                sha256 "${SHA_LIN_ARM}"
+              end
+
+              on_intel do
+                url "https://github.com/iJustinCabral/dotplan/releases/download/v#{version}/dotplan-linux-x86_64.tar.gz"
+                sha256 "${SHA_LIN_X64}"
+              end
+            end
+
+            def install
+              bin.install "dotplan"
+            end
+
+            test do
+              assert_match version.to_s, shell_output("#{bin}/dotplan --version")
+            end
+          end
+          EOF
+
+          cd tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/dotplan.rb
+          if ! git diff --cached --quiet; then
+            git commit -m "dotplan ${VERSION}"
+            git push
+          fi
