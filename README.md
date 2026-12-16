@@ -156,6 +156,10 @@ docker run -d --name dotplan \
   dotplan --listen 0.0.0.0:2222 --source https://example.com/plan.txt --host-key /var/lib/dotplan/host_key
 ```
 
+## Roadmap
+
+See [ROADMAP.md](ROADMAP.md) for upcoming releases and planned features (docs site, one-liner agent installer & `/llms.txt`, post-quantum SSH KEX, and multi-user `.plans/` mode).
+
 ## License
 
 MIT
