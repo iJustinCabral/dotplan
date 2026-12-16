@@ -8,7 +8,10 @@ use chrono::Local;
 use clap::{Args, Parser, Subcommand};
 use config::{absolutize, default_config_path, expand_tilde, Config, DEFAULT_COMMIT_PREFIX};
 use dialoguer::{Input, Select};
-use plan::{add_entry, parse_document, parse_open_todos, scaffold_plan, update_project, EntryKind};
+use plan::{
+    add_entry, parse_document, parse_open_todos, resolve_or_add_fix, resolve_todo_at_line,
+    scaffold_plan, update_project, EntryKind,
+};
 use std::fs;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -403,13 +406,23 @@ fn cmd_fix(
     args: FixArgs,
 ) -> Result<()> {
     if let Some(message) = args.message {
-        return cmd_add_entry(
-            config_path,
-            plan_override,
-            EntryKind::Fix,
-            &message,
-            args.push,
-        );
+        let trimmed = message.trim();
+        if trimmed.is_empty() {
+            return Err(anyhow!("entry message cannot be empty"));
+        }
+
+        let cfg = load_effective_config(config_path, plan_override)?;
+        let existing = read_plan(&cfg.plan_path)?;
+        let today = today_iso();
+        let updated = resolve_or_add_fix(&existing, trimmed, &today);
+        write_plan(&cfg.plan_path, &updated)?;
+        println!("+ {}", trimmed);
+
+        if args.push {
+            let res = git::push_plan(&cfg.plan_path, &cfg.commit_prefix, &today, None)?;
+            println!("Pushed ({})", res.commit_message);
+        }
+        return Ok(());
     }
 
     if !io::stdin().is_terminal() {
@@ -458,7 +471,7 @@ fn cmd_fix(
     };
 
     let today = today_iso();
-    let updated = add_entry(&existing, EntryKind::Fix, &final_msg, &today);
+    let updated = resolve_todo_at_line(&existing, open[selection].line_index, &final_msg, &today);
     write_plan(&cfg.plan_path, &updated)?;
     println!("+ {}", final_msg);
 

@@ -43,6 +43,7 @@ pub struct PlanDocument {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenTodo {
+    pub line_index: usize,
     pub date: Option<String>,
     pub text: String,
 }
@@ -133,6 +134,39 @@ pub fn add_entry(content: &str, kind: EntryKind, message: &str, date: &str) -> S
     }
 
     join_lines_lossless(&lines, eol, had_trailing_newline)
+}
+
+/// Replace an existing `- ` todo at `line_index` in place with `+ <final_message>` and bump
+/// the `Updated:` header to `date`. Preserves every other line byte-for-byte.
+pub fn resolve_todo_at_line(
+    content: &str,
+    line_index: usize,
+    final_message: &str,
+    date: &str,
+) -> String {
+    let eol = detect_eol(content);
+    let had_trailing_newline = content.ends_with('\n') || content.is_empty();
+    let mut lines = split_lines_lossless(content);
+
+    if line_index < lines.len() {
+        lines[line_index] = format!("+ {}", final_message.trim());
+    }
+    update_updated_header(&mut lines, date);
+
+    join_lines_lossless(&lines, eol, had_trailing_newline)
+}
+
+/// Resolve a matching open `- ` entry in place with `+ <message>` (and bump `Updated:`),
+/// or append `+ <message>` under today's `[date]` section if no matching `- ` entry exists.
+pub fn resolve_or_add_fix(content: &str, message: &str, date: &str) -> String {
+    let trimmed = message.trim();
+    let open = parse_open_todos(content);
+
+    if let Some(matched) = open.iter().find(|todo| fix_matches_todo(trimmed, &todo.text)) {
+        return resolve_todo_at_line(content, matched.line_index, trimmed, date);
+    }
+
+    add_entry(content, EntryKind::Fix, trimmed, date)
 }
 
 /// Update (or insert) the `Project:` header line and bump `Updated:` to `date`.
@@ -250,29 +284,37 @@ pub fn parse_document(content: &str) -> PlanDocument {
 /// Scan `plan.txt` for existing open `- ` items (ordered as they appear in the file, newest-first).
 /// Items that already have a matching `+ ` resolved entry are excluded.
 pub fn parse_open_todos(content: &str) -> Vec<OpenTodo> {
-    let doc = parse_document(content);
-    let mut resolved: Vec<String> = Vec::new();
+    let lines = split_lines_lossless(content);
+    let Some(plan_idx) = find_plan_header(&lines) else {
+        return Vec::new();
+    };
 
-    for section in &doc.sections {
-        for entry in &section.entries {
-            if entry.kind == EntryKind::Fix {
-                resolved.push(entry.text.clone());
-            }
+    let mut resolved: Vec<String> = Vec::new();
+    for line in &lines[plan_idx + 1..] {
+        if let Some(rest) = line.trim().strip_prefix("+ ") {
+            resolved.push(rest.trim().to_string());
         }
     }
 
+    let mut current_date: Option<String> = None;
     let mut open = Vec::new();
-    for section in &doc.sections {
-        let section_date = if section.date.is_empty() {
-            None
-        } else {
-            Some(section.date.clone())
-        };
-        for entry in &section.entries {
-            if entry.kind == EntryKind::Todo && !is_resolved(&entry.text, &resolved) {
+
+    for (idx, line) in lines.iter().enumerate().skip(plan_idx + 1) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(date) = parse_date_header(trimmed) {
+            current_date = Some(date.to_string());
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("- ") {
+            let text = rest.trim().to_string();
+            if !is_resolved(&text, &resolved) {
                 open.push(OpenTodo {
-                    date: section_date.clone(),
-                    text: entry.text.clone(),
+                    line_index: idx,
+                    date: current_date.clone(),
+                    text,
                 });
             }
         }
@@ -281,18 +323,20 @@ pub fn parse_open_todos(content: &str) -> Vec<OpenTodo> {
     open
 }
 
+fn fix_matches_todo(fix_text: &str, todo_text: &str) -> bool {
+    if fix_text == todo_text {
+        return true;
+    }
+    if let Some(rest) = fix_text.strip_prefix(todo_text) {
+        return rest.starts_with(" — ") || rest.starts_with(" - ") || rest.starts_with(" (");
+    }
+    false
+}
+
 fn is_resolved(todo_text: &str, resolved_items: &[String]) -> bool {
-    resolved_items.iter().any(|fix| {
-        if fix == todo_text {
-            return true;
-        }
-        if let Some(rest) = fix.strip_prefix(todo_text) {
-            return rest.starts_with(" — ")
-                || rest.starts_with(" - ")
-                || rest.starts_with(" (");
-        }
-        false
-    })
+    resolved_items
+        .iter()
+        .any(|fix| fix_matches_todo(fix, todo_text))
 }
 
 fn parse_entry_line(trimmed: &str) -> PlanEntry {
@@ -566,6 +610,50 @@ Plan:
         assert_eq!(doc.sections[0].entries.len(), 3);
         assert_eq!(doc.sections[0].entries[0].kind, EntryKind::Done);
         assert_eq!(doc.sections[0].entries[1].kind, EntryKind::Todo);
+    }
+
+    #[test]
+    fn resolves_todo_in_place_without_duplicating() {
+        let open = parse_open_todos(SAMPLE_PLAN);
+        assert_eq!(open.len(), 2);
+
+        let updated = resolve_todo_at_line(
+            SAMPLE_PLAN,
+            open[1].line_index,
+            "Wire /plan.txt into terminal view. — built in Rust",
+            "2026-12-16",
+        );
+
+        let expected = "\
+Login: alice                           Name: Alice (Lab)
+Project: Bench Computer v1
+Updated: 2026-12-16
+
+Plan:
+[2026-12-15]
+* Initialized hardware bench.
+- Flash OS onto Pi 5 and test latency.
++ Wire /plan.txt into terminal view. — built in Rust
+";
+        assert_eq!(updated, expected);
+    }
+
+    #[test]
+    fn resolve_or_add_fix_replaces_matching_todo_or_appends_new_fix() {
+        let replaced = resolve_or_add_fix(
+            SAMPLE_PLAN,
+            "Flash OS onto Pi 5 and test latency. — 42ms",
+            "2026-12-16",
+        );
+        assert!(replaced.contains("+ Flash OS onto Pi 5 and test latency. — 42ms\n"));
+        assert!(!replaced.contains("- Flash OS onto Pi 5 and test latency.\n"));
+
+        let standalone = resolve_or_add_fix(
+            SAMPLE_PLAN,
+            "Fixed unrelated serial cable",
+            "2026-12-16",
+        );
+        assert!(standalone.contains("[2026-12-16]\n+ Fixed unrelated serial cable\n\n[2026-12-15]\n"));
     }
 
     #[test]
