@@ -47,6 +47,7 @@ dotplan fix "<resolved item>"
 dotplan project "<project name>"
 dotplan project --rename "<new title>" [--from "<old title>"]
 dotplan project --list
+dotplan status [--json]
 dotplan show --json
 dotplan push
 ```

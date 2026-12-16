@@ -63,6 +63,10 @@ dotplan done "Shipped v0.2 sorting" --project dotplan -p
 # Open plan.txt in $EDITOR (fallback: vi)
 dotplan edit
 
+# Quick summary of active project, last update, and open `- ` items
+dotplan status
+dotplan status --json
+
 # Print plan.txt (or structured JSON for scripts/agents)
 dotplan show
 dotplan show --json
@@ -134,7 +138,7 @@ If `--source` is omitted, `dotplan serve` uses `plan_path` from your config file
 # Raw plain text (non-interactive / piped)
 ssh -T -p 2222 localhost
 
-# Interactive scrollable TUI (j/k, Up/Down, PgUp/PgDn, g/G, r, q)
+# Interactive scrollable TUI (j/k, ↑/↓, PgUp/PgDn, g/G, / search, n/N, ? help, r, q)
 ssh -p 2222 localhost
 ```
 

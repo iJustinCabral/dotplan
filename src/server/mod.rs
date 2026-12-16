@@ -3,6 +3,8 @@ mod tui;
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use clap::Args;
+use reqwest::header::{ETAG, IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED};
+use reqwest::StatusCode;
 use russh::server::{Auth, Handler, Msg, Session};
 use russh::{Channel, ChannelId, CryptoVec, MethodSet, Pty};
 use russh_keys::key::{KeyPair, PublicKey};
@@ -14,8 +16,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::{RwLock, Semaphore};
-use tracing::{info, warn};
-use tui::{parse_input, InputAction, PlanTui};
+use tracing::{debug, info, warn};
+use tui::{PlanTui, TuiOutcome};
 
 #[derive(Debug, Args)]
 pub struct ServeArgs {
@@ -44,6 +46,17 @@ pub struct ServeArgs {
     pub max_connections: usize,
 }
 
+#[derive(Debug, Default, Clone)]
+struct HttpCacheHeaders {
+    etag: Option<String>,
+    last_modified: Option<String>,
+}
+
+enum FetchOutcome {
+    Updated(String),
+    NotModified,
+}
+
 #[derive(Debug, Clone)]
 enum PlanSource {
     Http(String),
@@ -59,25 +72,57 @@ impl PlanSource {
         }
     }
 
-    async fn fetch(&self, client: &reqwest::Client) -> Result<String> {
+    async fn fetch(
+        &self,
+        client: &reqwest::Client,
+        cache: &mut HttpCacheHeaders,
+    ) -> Result<FetchOutcome> {
         match self {
             PlanSource::Http(url) => {
-                let resp = client
-                    .get(url)
+                let mut req = client.get(url);
+                if let Some(etag) = &cache.etag {
+                    req = req.header(IF_NONE_MATCH, etag);
+                }
+                if let Some(last_mod) = &cache.last_modified {
+                    req = req.header(IF_MODIFIED_SINCE, last_mod);
+                }
+
+                let resp = req
                     .send()
                     .await
                     .with_context(|| format!("HTTP request failed for {url}"))?;
                 let status = resp.status();
+
+                if status == StatusCode::NOT_MODIFIED {
+                    return Ok(FetchOutcome::NotModified);
+                }
                 if !status.is_success() {
                     return Err(anyhow!("HTTP {status} when fetching {url}"));
                 }
-                resp.text()
+
+                if let Some(etag) = resp.headers().get(ETAG).and_then(|v| v.to_str().ok()) {
+                    cache.etag = Some(etag.to_string());
+                }
+                if let Some(lm) = resp
+                    .headers()
+                    .get(LAST_MODIFIED)
+                    .and_then(|v| v.to_str().ok())
+                {
+                    cache.last_modified = Some(lm.to_string());
+                }
+
+                let body = resp
+                    .text()
                     .await
-                    .with_context(|| format!("failed reading HTTP body from {url}"))
+                    .with_context(|| format!("failed reading HTTP body from {url}"))?;
+                Ok(FetchOutcome::Updated(body))
             }
-            PlanSource::File(path) => tokio::fs::read_to_string(path)
-                .await
-                .with_context(|| format!("failed reading local plan file {}", path.display())),
+            PlanSource::File(path) => {
+                let body = tokio::fs::read_to_string(path).await.with_context(|| {
+                    format!("failed reading local plan file {}", path.display())
+                })?;
+                Ok(FetchOutcome::Updated(body))
+            }
         }
     }
 }
@@ -276,38 +321,32 @@ impl Handler for ConnectionHandler {
         data: &[u8],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        let action = parse_input(data);
-        if action == InputAction::None {
-            return Ok(());
-        }
+        let outcome = {
+            let Some(viewer) = self.channels.get_mut(&channel).and_then(|c| c.tui.as_mut()) else {
+                return Ok(());
+            };
+            viewer.handle_bytes(data)?
+        };
 
-        if action == InputAction::Quit {
-            if let Some(state) = self.channels.remove(&channel) {
-                if let Some(viewer) = state.tui {
-                    let leave = viewer.leave();
-                    session.data(channel, CryptoVec::from_slice(&leave));
+        match outcome {
+            TuiOutcome::Ignored => {}
+            TuiOutcome::Redraw(bytes) => {
+                session.data(channel, CryptoVec::from_slice(&bytes));
+            }
+            TuiOutcome::Refresh => {
+                let latest = self.store.get(self.username.as_deref()).await;
+                if let Some(viewer) = self.channels.get_mut(&channel).and_then(|c| c.tui.as_mut()) {
+                    viewer.set_content(latest);
+                    let frame = viewer.render()?;
+                    session.data(channel, CryptoVec::from_slice(&frame));
                 }
             }
-            session.exit_status_request(channel, 0);
-            session.eof(channel);
-            session.close(channel);
-            return Ok(());
-        }
-
-        if action == InputAction::Refresh {
-            let latest = self.store.get(self.username.as_deref()).await;
-            if let Some(viewer) = self.channels.get_mut(&channel).and_then(|c| c.tui.as_mut()) {
-                viewer.set_content(latest);
-                let frame = viewer.render()?;
-                session.data(channel, CryptoVec::from_slice(&frame));
-            }
-            return Ok(());
-        }
-
-        if let Some(viewer) = self.channels.get_mut(&channel).and_then(|c| c.tui.as_mut()) {
-            if viewer.apply_action(action) {
-                let frame = viewer.render()?;
-                session.data(channel, CryptoVec::from_slice(&frame));
+            TuiOutcome::Quit(leave_bytes) => {
+                self.channels.remove(&channel);
+                session.data(channel, CryptoVec::from_slice(&leave_bytes));
+                session.exit_status_request(channel, 0);
+                session.eof(channel);
+                session.close(channel);
             }
         }
 
@@ -334,14 +373,21 @@ pub async fn run_server(args: ServeArgs) -> Result<()> {
     let source = PlanSource::parse(source_raw);
 
     let host_key = load_or_generate_host_key(&args.host_key)?;
+    let fingerprint = host_key
+        .clone_public_key()
+        .map(|pk| format!("SHA256:{}", pk.fingerprint()))
+        .unwrap_or_else(|_| "unknown".to_string());
+
     let http_client = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
         .user_agent(concat!("dotplan/", env!("CARGO_PKG_VERSION")))
         .build()
         .context("failed to initialize HTTP client")?;
 
-    let initial_content = match source.fetch(&http_client).await {
-        Ok(text) => text,
+    let mut cache_headers = HttpCacheHeaders::default();
+    let initial_content = match source.fetch(&http_client, &mut cache_headers).await {
+        Ok(FetchOutcome::Updated(text)) => text,
+        Ok(FetchOutcome::NotModified) => String::new(),
         Err(err) => {
             warn!(error = %err, source = %source_raw, "initial plan fetch failed; serving placeholder until next poll succeeds");
             "Plan temporarily unavailable. Retrying shortly.\n".to_string()
@@ -351,7 +397,7 @@ pub async fn run_server(args: ServeArgs) -> Result<()> {
     let store = PlanStore::new(initial_content);
     let poll_interval = Duration::from_secs(args.poll_secs.max(1));
 
-    // Spawn background poller task.
+    // Spawn background poller task with conditional HTTP caching (ETag / If-Modified-Since).
     {
         let store = store.clone();
         let source = source.clone();
@@ -363,9 +409,12 @@ pub async fn run_server(args: ServeArgs) -> Result<()> {
             ticker.tick().await;
             loop {
                 ticker.tick().await;
-                match source.fetch(&client).await {
-                    Ok(text) => {
+                match source.fetch(&client, &mut cache_headers).await {
+                    Ok(FetchOutcome::Updated(text)) => {
                         store.set_default(text).await;
+                    }
+                    Ok(FetchOutcome::NotModified) => {
+                        debug!(source = %source_label, "plan unchanged (HTTP 304 Not Modified)");
                     }
                     Err(err) => {
                         warn!(
@@ -402,6 +451,7 @@ pub async fn run_server(args: ServeArgs) -> Result<()> {
     info!(
         listen = %args.listen,
         source = %source_raw,
+        host_key_fingerprint = %fingerprint,
         poll_secs = args.poll_secs.max(1),
         idle_timeout_secs = args.idle_timeout_secs.max(1),
         max_connections = max_conns,
@@ -540,9 +590,9 @@ mod tests {
         }
 
         let reloaded = load_or_generate_host_key(&key_path).unwrap();
-        assert_eq!(
-            generated.clone_public_key().unwrap(),
-            reloaded.clone_public_key().unwrap()
-        );
+        let pub1 = generated.clone_public_key().unwrap();
+        let pub2 = reloaded.clone_public_key().unwrap();
+        assert_eq!(pub1, pub2);
+        assert!(!pub1.fingerprint().is_empty());
     }
 }

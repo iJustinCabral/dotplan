@@ -13,6 +13,7 @@ use plan::{
     rename_project, resolve_or_add_fix, resolve_todo_at_line, scaffold_plan, update_project,
     EntryKind,
 };
+use serde::Serialize;
 use std::fs;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -57,6 +58,9 @@ enum Commands {
 
     /// Open plan.txt in $EDITOR (fallback: vi)
     Edit,
+
+    /// Print a compact summary of the active project, last update, and open `- ` items
+    Status(StatusArgs),
 
     /// Print plan.txt verbatim (or structured JSON with --json)
     Show(ShowArgs),
@@ -146,6 +150,13 @@ struct ProjectArgs {
 }
 
 #[derive(Debug, Args)]
+struct StatusArgs {
+    /// Output structured JSON summary
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
 struct ShowArgs {
     /// Output structured JSON instead of raw plan.txt
     #[arg(long)]
@@ -198,6 +209,7 @@ fn run() -> Result<()> {
                 Commands::Fix(args) => cmd_fix(&config_path, plan_override, args),
                 Commands::Project(args) => cmd_project(&config_path, plan_override, args),
                 Commands::Edit => cmd_edit(&config_path, plan_override),
+                Commands::Status(args) => cmd_status(&config_path, plan_override, args),
                 Commands::Show(args) => cmd_show(&config_path, plan_override, args),
                 Commands::Push(args) => {
                     cmd_push(&config_path, plan_override, args.message.as_deref())
@@ -749,6 +761,79 @@ fn cmd_edit(config_path: &Path, plan_override: Option<PathBuf>) -> Result<()> {
             editor_raw,
             status
         ));
+    }
+
+    Ok(())
+}
+
+#[derive(Debug, Serialize)]
+struct StatusTodoJson {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    date: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    project: Option<String>,
+    text: String,
+}
+
+#[derive(Debug, Serialize)]
+struct StatusJson {
+    project: Option<String>,
+    projects: Vec<String>,
+    updated: Option<String>,
+    open_count: usize,
+    open_todos: Vec<StatusTodoJson>,
+}
+
+fn cmd_status(
+    config_path: &Path,
+    plan_override: Option<PathBuf>,
+    args: StatusArgs,
+) -> Result<()> {
+    let cfg = load_effective_config(config_path, plan_override)?;
+    let content = read_plan(&cfg.plan_path)?;
+    let doc = parse_document(&content);
+    let open = parse_open_todos(&content);
+
+    if args.json {
+        let payload = StatusJson {
+            project: doc.project,
+            projects: doc.projects,
+            updated: doc.updated,
+            open_count: open.len(),
+            open_todos: open
+                .into_iter()
+                .map(|t| StatusTodoJson {
+                    date: t.date,
+                    project: t.project,
+                    text: t.text,
+                })
+                .collect(),
+        };
+        let json = serde_json::to_string_pretty(&payload)
+            .context("failed to serialize status to JSON")?;
+        println!("{json}");
+        return Ok(());
+    }
+
+    println!(
+        "Project: {}",
+        doc.project.as_deref().unwrap_or("(none)")
+    );
+    if doc.projects.len() > 1 {
+        println!("Projects: {}", doc.projects.join(", "));
+    }
+    println!(
+        "Updated: {}",
+        doc.updated.as_deref().unwrap_or("(unknown)")
+    );
+    println!("Open (- ): {}", open.len());
+    for item in &open {
+        match (&item.date, &item.project) {
+            (Some(date), Some(proj)) => println!("  [{} · {}] {}", date, proj, item.text),
+            (Some(date), None) => println!("  [{}] {}", date, item.text),
+            (None, Some(proj)) => println!("  [{}] {}", proj, item.text),
+            (None, None) => println!("  {}", item.text),
+        }
     }
 
     Ok(())

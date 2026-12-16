@@ -20,20 +20,21 @@ Living roadmap for upcoming releases, ideas, and open-source milestones.
 
 ---
 
-## `v0.2.0` — CLI Ergonomics, Multi-Project & Server Polish
+## Shipped (`v0.2.0`)
 
 - [x] **No-`$HOME` Support for `dotplan serve`:** Avoid requiring `$HOME`/config lookup when `--source` is explicit (clean compatibility with `systemd` `DynamicUser=yes` and minimal containers).
 - [x] **Automatic Entry Sorting (`*` → `+` → `-`):** Stably sort each modified date/project block so completed tasks sit on top, fixes (`+`) next, and unfinished (`-`) items at the bottom.
 - [x] **Multi-Project Workflows & Project Renaming:** Support multiple `# <Project>` subsections inside one `plan.txt`, interactive `dotplan project` switching/creation/renaming, `--rename` / `--from` / `--list` flags, and `-P`/`--project` entry targeting.
-- [ ] **Post-Quantum SSH Key Exchange:** Upgrade `russh` (`0.54+`) to advertise `mlkem768x25519-sha256` and silence OpenSSH's post-quantum KEX warning on modern clients.
-- [ ] **Conditional HTTP Polling:** Support `ETag` and `If-Modified-Since` headers in the background poller to minimize bandwidth on frequent polls.
-- [ ] **Startup Fingerprint Logging:** Log the SHA256 Ed25519 host-key fingerprint on `dotplan serve` startup so operators can publish it on their site.
-- [ ] **In-TUI Search & Help:** Add `/` incremental search inside the interactive SSH TUI and a `?` keybinding overlay.
+- [x] **Conditional HTTP Polling:** Support `ETag` and `If-Modified-Since` (`304 Not Modified`) in the background poller to minimize bandwidth on frequent polls.
+- [x] **Startup Fingerprint Logging:** Log the `SHA256:...` Ed25519 host-key fingerprint on `dotplan serve` startup so operators can verify/publish it directly from logs.
+- [x] **In-TUI Search & Help:** `/` incremental search with `n`/`N` match jumping and a `?` keybinding overlay inside the interactive SSH TUI.
+- [x] **`dotplan status [--json]`:** Compact one-screen summary of the active project, last update date, and open `- ` items.
 
 ---
 
-## `v0.3.0+` — Multi-User & Distribution
+## Up Next (`v0.3.0+`) — Crypto, Multi-User & Distribution
 
+- [ ] **Post-Quantum SSH Key Exchange:** Upgrade `russh` (`0.54+`) to advertise `mlkem768x25519-sha256` and silence OpenSSH's post-quantum KEX warning on modern clients.
 - [ ] **Multi-User `.plans/` Mode:** Allow `--source` to point at a `.plans/` directory (or index manifest) so teams and small studios can host `ssh alice@plan.example.com`, `ssh bob@plan.example.com`, and a merged team/studio view from a single binary.
 - [ ] **Package Managers & Containers:**
   - Publish to `crates.io` (`cargo install dotplan`).
@@ -43,6 +44,5 @@ Living roadmap for upcoming releases, ideas, and open-source milestones.
   - **Privacy-respecting install counts:** Pull public GitHub Release asset download counts (plus future `crates.io` / Homebrew stats) to show total installs on `dotplan.sh` with zero phone-home telemetry in the binary.
   - **Opt-in live `.plan` directory ("finger ring"):** Let anyone hosting a public `dotplan serve` server list their `ssh` address + `plan.txt` URL (e.g. via a simple JSON PR) to showcase active builders and live server count on `dotplan.sh`.
 - [ ] **CLI Quality-of-Life:**
-  - `dotplan status` — compact one-screen summary of current project, last update date, and open `- ` count.
   - `dotplan log --days <n>` — filter recent date blocks for weekly standups or changelogs.
   - Optional RSS/Atom feed generator from `plan.txt` sections so readers can subscribe in feed readers alongside `ssh`.

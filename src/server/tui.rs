@@ -3,7 +3,7 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use ratatui::{Terminal, TerminalOptions, Viewport};
 use std::io::{self, Write};
 use std::sync::{Arc, Mutex};
@@ -24,6 +24,26 @@ pub enum InputAction {
     Top,
     Bottom,
     Refresh,
+    StartSearch,
+    NextMatch,
+    PrevMatch,
+    ToggleHelp,
+    Escape,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum TuiOutcome {
+    Ignored,
+    Redraw(Vec<u8>),
+    Refresh,
+    Quit(Vec<u8>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ViewMode {
+    Normal,
+    Search,
+    Help,
 }
 
 #[derive(Clone, Default)]
@@ -57,6 +77,10 @@ pub struct PlanTui {
     width: u16,
     height: u16,
     scroll: u16,
+    mode: ViewMode,
+    search_query: String,
+    match_lines: Vec<usize>,
+    current_match: Option<usize>,
 }
 
 impl PlanTui {
@@ -72,6 +96,10 @@ impl PlanTui {
             width,
             height,
             scroll: 0,
+            mode: ViewMode::Normal,
+            search_query: String::new(),
+            match_lines: Vec::new(),
+            current_match: None,
         })
     }
 
@@ -88,9 +116,10 @@ impl PlanTui {
         LEAVE_ALT_SCREEN.to_vec()
     }
 
-    /// Update the cached plan text and clamp scroll offset.
+    /// Update the cached plan text, refresh search matches, and clamp scroll offset.
     pub fn set_content(&mut self, content: String) {
         self.content = content;
+        self.recompute_matches(false);
         self.clamp_scroll();
     }
 
@@ -103,6 +132,145 @@ impl PlanTui {
         let mut out = b"\x1b[2J\x1b[H".to_vec();
         out.extend_from_slice(&self.render()?);
         Ok(out)
+    }
+
+    /// Handle raw SSH channel input bytes according to the current TUI mode.
+    pub fn handle_bytes(&mut self, data: &[u8]) -> Result<TuiOutcome> {
+        if data.is_empty() {
+            return Ok(TuiOutcome::Ignored);
+        }
+
+        // Ctrl+C always exits cleanly in any mode.
+        if data == [0x03] {
+            return Ok(TuiOutcome::Quit(self.leave()));
+        }
+
+        match self.mode {
+            ViewMode::Search => self.handle_search_bytes(data),
+            ViewMode::Help => self.handle_help_bytes(data),
+            ViewMode::Normal => self.handle_normal_bytes(data),
+        }
+    }
+
+    fn handle_search_bytes(&mut self, data: &[u8]) -> Result<TuiOutcome> {
+        // Standalone Esc cancels search and clears query.
+        if data == [0x1b] {
+            self.mode = ViewMode::Normal;
+            self.search_query.clear();
+            self.match_lines.clear();
+            self.current_match = None;
+            return Ok(TuiOutcome::Redraw(self.render()?));
+        }
+
+        // Ignore multi-byte ANSI escape sequences while typing in search prompt.
+        if data.starts_with(b"\x1b") {
+            return Ok(TuiOutcome::Ignored);
+        }
+
+        let mut changed = false;
+        let Ok(text) = std::str::from_utf8(data) else {
+            return Ok(TuiOutcome::Ignored);
+        };
+
+        for ch in text.chars() {
+            match ch {
+                '\r' | '\n' => {
+                    self.mode = ViewMode::Normal;
+                    changed = true;
+                    break;
+                }
+                '\u{7f}' | '\u{08}' => {
+                    if self.search_query.pop().is_some() {
+                        self.recompute_matches(true);
+                        changed = true;
+                    }
+                }
+                c if !c.is_control() => {
+                    if self.search_query.chars().count() < 64 {
+                        self.search_query.push(c);
+                        self.recompute_matches(true);
+                        changed = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if changed {
+            Ok(TuiOutcome::Redraw(self.render()?))
+        } else {
+            Ok(TuiOutcome::Ignored)
+        }
+    }
+
+    fn handle_help_bytes(&mut self, data: &[u8]) -> Result<TuiOutcome> {
+        let action = parse_input(data);
+        match action {
+            InputAction::Quit => Ok(TuiOutcome::Quit(self.leave())),
+            InputAction::ToggleHelp | InputAction::Escape => {
+                self.mode = ViewMode::Normal;
+                Ok(TuiOutcome::Redraw(self.render()?))
+            }
+            _ => {
+                if matches!(data, b" " | b"\r" | b"\n") {
+                    self.mode = ViewMode::Normal;
+                    Ok(TuiOutcome::Redraw(self.render()?))
+                } else {
+                    Ok(TuiOutcome::Ignored)
+                }
+            }
+        }
+    }
+
+    fn handle_normal_bytes(&mut self, data: &[u8]) -> Result<TuiOutcome> {
+        let action = parse_input(data);
+        match action {
+            InputAction::None => Ok(TuiOutcome::Ignored),
+            InputAction::Quit => Ok(TuiOutcome::Quit(self.leave())),
+            InputAction::Escape => {
+                if !self.search_query.is_empty() {
+                    self.search_query.clear();
+                    self.match_lines.clear();
+                    self.current_match = None;
+                    Ok(TuiOutcome::Redraw(self.render()?))
+                } else {
+                    Ok(TuiOutcome::Quit(self.leave()))
+                }
+            }
+            InputAction::Refresh => Ok(TuiOutcome::Refresh),
+            InputAction::StartSearch => {
+                self.mode = ViewMode::Search;
+                self.search_query.clear();
+                self.match_lines.clear();
+                self.current_match = None;
+                Ok(TuiOutcome::Redraw(self.render()?))
+            }
+            InputAction::ToggleHelp => {
+                self.mode = ViewMode::Help;
+                Ok(TuiOutcome::Redraw(self.render()?))
+            }
+            InputAction::NextMatch => {
+                if self.jump_match(true) {
+                    Ok(TuiOutcome::Redraw(self.render()?))
+                } else {
+                    Ok(TuiOutcome::Ignored)
+                }
+            }
+            InputAction::PrevMatch => {
+                if self.jump_match(false) {
+                    Ok(TuiOutcome::Redraw(self.render()?))
+                } else {
+                    Ok(TuiOutcome::Ignored)
+                }
+            }
+            other => {
+                if self.apply_action(other) {
+                    Ok(TuiOutcome::Redraw(self.render()?))
+                } else {
+                    Ok(TuiOutcome::Ignored)
+                }
+            }
+        }
     }
 
     /// Apply a navigation action; returns `true` if a redraw is needed.
@@ -140,20 +308,85 @@ impl PlanTui {
                 self.clamp_scroll();
                 return true;
             }
-            InputAction::None | InputAction::Quit => return false,
+            _ => return false,
         }
 
         self.clamp_scroll();
         self.scroll != prev
     }
 
+    fn recompute_matches(&mut self, jump_to_first: bool) {
+        self.match_lines.clear();
+        let query = self.search_query.trim().to_ascii_lowercase();
+        if query.is_empty() {
+            self.current_match = None;
+            return;
+        }
+
+        for (idx, line) in self.content.lines().enumerate() {
+            if line.to_ascii_lowercase().contains(&query) {
+                self.match_lines.push(idx);
+            }
+        }
+
+        if self.match_lines.is_empty() {
+            self.current_match = None;
+        } else if jump_to_first {
+            self.current_match = Some(0);
+            self.scroll_to_line(self.match_lines[0]);
+        } else {
+            self.current_match = self
+                .current_match
+                .map(|m| m.min(self.match_lines.len() - 1))
+                .or(Some(0));
+        }
+    }
+
+    fn jump_match(&mut self, forward: bool) -> bool {
+        if self.match_lines.is_empty() {
+            return false;
+        }
+        let len = self.match_lines.len();
+        let next = match self.current_match {
+            Some(idx) if forward => (idx + 1) % len,
+            Some(idx) => (idx + len - 1) % len,
+            None => 0,
+        };
+        self.current_match = Some(next);
+        self.scroll_to_line(self.match_lines[next]);
+        true
+    }
+
+    fn scroll_to_line(&mut self, raw_line_idx: usize) {
+        let w = (self.width as usize).max(1);
+        let mut visual_row = 0usize;
+        for (idx, line) in self.content.lines().enumerate() {
+            if idx == raw_line_idx {
+                break;
+            }
+            let len = line.chars().count();
+            visual_row += if len == 0 { 1 } else { len.div_ceil(w) };
+        }
+        self.scroll = visual_row.min(u16::MAX as usize) as u16;
+        self.clamp_scroll();
+    }
+
     pub fn render(&mut self) -> Result<Vec<u8>> {
         self.clamp_scroll();
-        let styled_lines = style_plan_lines(&self.content);
+        let active_match_line = self
+            .current_match
+            .and_then(|idx| self.match_lines.get(idx).copied());
+        let styled_lines = style_plan_lines(
+            &self.content,
+            &self.search_query,
+            &self.match_lines,
+            active_match_line,
+        );
         let total_wrapped = self.wrapped_line_count();
         let body_h = self.body_height() as usize;
         let max_scroll = self.max_scroll();
         let scroll = self.scroll;
+        let mode = self.mode;
 
         let title = header_summary(&self.content);
         let pos_label = if max_scroll == 0 {
@@ -167,6 +400,60 @@ impl PlanTui {
                 total_wrapped,
                 pct
             )
+        };
+
+        let footer_line = match self.mode {
+            ViewMode::Search => {
+                let status = if self.search_query.is_empty() {
+                    "type to search · Enter confirm · Esc cancel".to_string()
+                } else if self.match_lines.is_empty() {
+                    "no matches · Esc cancel".to_string()
+                } else {
+                    format!(
+                        "{} match{} · Enter confirm · Esc cancel",
+                        self.match_lines.len(),
+                        if self.match_lines.len() == 1 { "" } else { "es" }
+                    )
+                };
+                Line::from(vec![
+                    Span::styled(
+                        " /",
+                        Style::default()
+                            .fg(Color::Yellow)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!("{}_  ", self.search_query),
+                        Style::default().fg(Color::White),
+                    ),
+                    Span::styled(status, Style::default().fg(Color::DarkGray)),
+                ])
+            }
+            ViewMode::Normal if !self.search_query.is_empty() => {
+                let match_info = match self.current_match {
+                    Some(idx) => format!("{}/{}", idx + 1, self.match_lines.len()),
+                    None => "0/0".to_string(),
+                };
+                Line::from(vec![
+                    Span::styled(
+                        format!(" /{} [{}] ", self.search_query, match_info),
+                        Style::default()
+                            .fg(Color::Yellow)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!("· n/N next/prev · Esc clear · ? help · q quit   [{}]", pos_label),
+                        Style::default().fg(Color::DarkGray),
+                    ),
+                ])
+            }
+            _ => Line::from(Span::styled(
+                format!(
+                    " j/k ↑/↓ scroll · / search · ? help · r refresh · q quit   [{}]",
+                    pos_label
+                ),
+                Style::default().fg(Color::DarkGray),
+            )),
         };
 
         self.terminal.draw(|frame| {
@@ -196,15 +483,12 @@ impl PlanTui {
                 .scroll((scroll, 0));
             frame.render_widget(body, chunks[1]);
 
-            let footer_text = format!(
-                " j/k ↑/↓ scroll · PgUp/PgDn · g/G top/end · r refresh · q quit   [{}]",
-                pos_label
-            );
-            let footer = Paragraph::new(Line::from(Span::styled(
-                footer_text,
-                Style::default().fg(Color::DarkGray),
-            )));
+            let footer = Paragraph::new(footer_line);
             frame.render_widget(footer, chunks[2]);
+
+            if mode == ViewMode::Help {
+                render_help_overlay(frame, area);
+            }
         })?;
 
         Ok(self.writer.take())
@@ -236,6 +520,65 @@ impl PlanTui {
             self.scroll = max;
         }
     }
+}
+
+fn render_help_overlay(frame: &mut ratatui::Frame, area: Rect) {
+    let popup_w = 50u16.min(area.width.saturating_sub(2)).max(20);
+    let popup_h = 13u16.min(area.height.saturating_sub(2)).max(6);
+    let x = area.x + area.width.saturating_sub(popup_w) / 2;
+    let y = area.y + area.height.saturating_sub(popup_h) / 2;
+    let rect = Rect::new(x, y, popup_w, popup_h);
+
+    let key_style = Style::default()
+        .fg(Color::Cyan)
+        .add_modifier(Modifier::BOLD);
+    let help_lines = vec![
+        Line::from(vec![
+            Span::styled("  j / k, ↑ / ↓   ", key_style),
+            Span::raw("Scroll down / up"),
+        ]),
+        Line::from(vec![
+            Span::styled("  PgUp / PgDn    ", key_style),
+            Span::raw("Scroll page up / down"),
+        ]),
+        Line::from(vec![
+            Span::styled("  u / d          ", key_style),
+            Span::raw("Scroll half-page up / down"),
+        ]),
+        Line::from(vec![
+            Span::styled("  g / G          ", key_style),
+            Span::raw("Jump to top / bottom"),
+        ]),
+        Line::from(vec![
+            Span::styled("  /              ", key_style),
+            Span::raw("Search text (Enter confirm)"),
+        ]),
+        Line::from(vec![
+            Span::styled("  n / N          ", key_style),
+            Span::raw("Next / previous search match"),
+        ]),
+        Line::from(vec![
+            Span::styled("  r              ", key_style),
+            Span::raw("Refresh plan from server cache"),
+        ]),
+        Line::from(vec![
+            Span::styled("  ? / Esc        ", key_style),
+            Span::raw("Toggle help / clear search"),
+        ]),
+        Line::from(vec![
+            Span::styled("  q / Ctrl+C     ", key_style),
+            Span::raw("Quit"),
+        ]),
+    ];
+
+    let block = Block::default()
+        .title(" dotplan keys (Esc or ? to close) ")
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Cyan));
+
+    frame.render_widget(Clear, rect);
+    let widget = Paragraph::new(help_lines).block(block);
+    frame.render_widget(widget, rect);
 }
 
 fn build_terminal(
@@ -289,49 +632,51 @@ fn header_summary(content: &str) -> String {
     }
 }
 
-fn style_plan_lines(content: &str) -> Vec<Line<'static>> {
+fn style_plan_lines(
+    content: &str,
+    search_query: &str,
+    match_lines: &[usize],
+    active_match_line: Option<usize>,
+) -> Vec<Line<'static>> {
     let mut in_plan = false;
     let mut out = Vec::new();
+    let has_search = !search_query.trim().is_empty();
 
-    for raw_line in content.lines() {
+    for (idx, raw_line) in content.lines().enumerate() {
         let trimmed = raw_line.trim();
+        let is_match = has_search && match_lines.contains(&idx);
+        let is_active = active_match_line == Some(idx);
 
-        if !in_plan && trimmed.eq_ignore_ascii_case("plan:") {
+        let mut line = if !in_plan && trimmed.eq_ignore_ascii_case("plan:") {
             in_plan = true;
-            out.push(Line::from(Span::styled(
+            Line::from(Span::styled(
                 raw_line.to_string(),
                 Style::default()
                     .fg(Color::Cyan)
                     .add_modifier(Modifier::BOLD),
-            )));
-            continue;
-        }
-
-        if !in_plan {
+            ))
+        } else if !in_plan {
             if let Some(colon) = raw_line.find(':') {
                 let (key, rest) = raw_line.split_at(colon + 1);
-                out.push(Line::from(vec![
+                Line::from(vec![
                     Span::styled(
                         key.to_string(),
                         Style::default().add_modifier(Modifier::BOLD),
                     ),
                     Span::raw(rest.to_string()),
-                ]));
+                ])
             } else {
-                out.push(Line::raw(raw_line.to_string()));
+                Line::raw(raw_line.to_string())
             }
-            continue;
-        }
-
-        if trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() == 12 {
-            out.push(Line::from(Span::styled(
+        } else if trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() == 12 {
+            Line::from(Span::styled(
                 raw_line.to_string(),
                 Style::default()
                     .fg(Color::Cyan)
                     .add_modifier(Modifier::BOLD),
-            )));
+            ))
         } else if let Some(rest) = raw_line.strip_prefix("# ") {
-            out.push(Line::from(vec![
+            Line::from(vec![
                 Span::styled(
                     "# ",
                     Style::default()
@@ -344,9 +689,9 @@ fn style_plan_lines(content: &str) -> Vec<Line<'static>> {
                         .fg(Color::White)
                         .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
                 ),
-            ]));
+            ])
         } else if let Some(rest) = raw_line.strip_prefix("* ") {
-            out.push(Line::from(vec![
+            Line::from(vec![
                 Span::styled(
                     "* ",
                     Style::default()
@@ -354,9 +699,9 @@ fn style_plan_lines(content: &str) -> Vec<Line<'static>> {
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::raw(rest.to_string()),
-            ]));
+            ])
         } else if let Some(rest) = raw_line.strip_prefix("- ") {
-            out.push(Line::from(vec![
+            Line::from(vec![
                 Span::styled(
                     "- ",
                     Style::default()
@@ -364,9 +709,9 @@ fn style_plan_lines(content: &str) -> Vec<Line<'static>> {
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::raw(rest.to_string()),
-            ]));
+            ])
         } else if let Some(rest) = raw_line.strip_prefix("+ ") {
-            out.push(Line::from(vec![
+            Line::from(vec![
                 Span::styled(
                     "+ ",
                     Style::default()
@@ -374,10 +719,23 @@ fn style_plan_lines(content: &str) -> Vec<Line<'static>> {
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::raw(rest.to_string()),
-            ]));
+            ])
         } else {
-            out.push(Line::raw(raw_line.to_string()));
+            Line::raw(raw_line.to_string())
+        };
+
+        if is_active {
+            line = line.patch_style(
+                Style::default()
+                    .bg(Color::Yellow)
+                    .fg(Color::Black)
+                    .add_modifier(Modifier::BOLD),
+            );
+        } else if is_match {
+            line = line.patch_style(Style::default().add_modifier(Modifier::REVERSED));
         }
+
+        out.push(line);
     }
 
     if out.is_empty() {
@@ -396,12 +754,10 @@ pub fn parse_input(data: &[u8]) -> InputAction {
         return InputAction::None;
     }
 
-    // Standalone Escape key quits.
     if data == [0x1b] {
-        return InputAction::Quit;
+        return InputAction::Escape;
     }
 
-    // Check common ANSI escape sequences first.
     if data.starts_with(b"\x1b[") || data.starts_with(b"\x1bO") {
         return match data {
             b"\x1b[A" | b"\x1bOA" => InputAction::ScrollUp(1),
@@ -425,6 +781,10 @@ pub fn parse_input(data: &[u8]) -> InputAction {
         b'g' => InputAction::Top,
         b'G' => InputAction::Bottom,
         b'r' | b'R' | 0x0c => InputAction::Refresh,
+        b'/' => InputAction::StartSearch,
+        b'n' => InputAction::NextMatch,
+        b'N' => InputAction::PrevMatch,
+        b'?' => InputAction::ToggleHelp,
         _ => InputAction::None,
     }
 }
@@ -436,7 +796,7 @@ mod tests {
     #[test]
     fn parses_key_bindings_correctly() {
         assert_eq!(parse_input(b"q"), InputAction::Quit);
-        assert_eq!(parse_input(b"\x1b"), InputAction::Quit);
+        assert_eq!(parse_input(b"\x1b"), InputAction::Escape);
         assert_eq!(parse_input(b"\x03"), InputAction::Quit);
         assert_eq!(parse_input(b"j"), InputAction::ScrollDown(1));
         assert_eq!(parse_input(b"k"), InputAction::ScrollUp(1));
@@ -447,11 +807,17 @@ mod tests {
         assert_eq!(parse_input(b"g"), InputAction::Top);
         assert_eq!(parse_input(b"G"), InputAction::Bottom);
         assert_eq!(parse_input(b"r"), InputAction::Refresh);
+        assert_eq!(parse_input(b"/"), InputAction::StartSearch);
+        assert_eq!(parse_input(b"n"), InputAction::NextMatch);
+        assert_eq!(parse_input(b"N"), InputAction::PrevMatch);
+        assert_eq!(parse_input(b"?"), InputAction::ToggleHelp);
     }
 
     #[test]
     fn renders_and_clamps_scrolling() {
-        let mut content = String::from("Login: alice\nProject: Test\nUpdated: 2026-12-15\n\nPlan:\n[2026-12-15]\n");
+        let mut content = String::from(
+            "Login: alice\nProject: Test\nUpdated: 2026-12-15\n\nPlan:\n[2026-12-15]\n",
+        );
         for i in 0..30 {
             content.push_str(&format!("* Completed task #{i}\n"));
         }
@@ -468,7 +834,6 @@ mod tests {
         let max = tui.scroll;
         assert!(max > 5);
 
-        // Scrolling past bottom does not exceed max.
         assert!(!tui.apply_action(InputAction::ScrollDown(10)));
         assert_eq!(tui.scroll, max);
 
@@ -477,5 +842,50 @@ mod tests {
 
         let resized = tui.resize(100, 20).unwrap();
         assert!(!resized.is_empty());
+    }
+
+    #[test]
+    fn supports_search_navigation_and_help_overlay() {
+        let mut content = String::from(
+            "Login: alice\nProject: Rover\nUpdated: 2026-12-16\n\nPlan:\n[2026-12-16]\n",
+        );
+        for i in 0..20 {
+            content.push_str(&format!("* Regular item {i}\n"));
+        }
+        content.push_str("- Calibrate whisper latency\n");
+        content.push_str("+ Fixed whisper mic gain\n");
+
+        let mut tui = PlanTui::new(content, 80, 14).unwrap();
+        tui.enter().unwrap();
+
+        // Enter search mode and type "whisper"
+        assert!(matches!(tui.handle_bytes(b"/").unwrap(), TuiOutcome::Redraw(_)));
+        assert_eq!(tui.mode, ViewMode::Search);
+        assert!(matches!(
+            tui.handle_bytes(b"whisper").unwrap(),
+            TuiOutcome::Redraw(_)
+        ));
+        assert_eq!(tui.match_lines.len(), 2);
+        assert_eq!(tui.current_match, Some(0));
+
+        // Confirm search and jump to next match
+        assert!(matches!(tui.handle_bytes(b"\r").unwrap(), TuiOutcome::Redraw(_)));
+        assert_eq!(tui.mode, ViewMode::Normal);
+        assert!(matches!(tui.handle_bytes(b"n").unwrap(), TuiOutcome::Redraw(_)));
+        assert_eq!(tui.current_match, Some(1));
+
+        // First Esc clears search instead of quitting; second Esc quits
+        assert!(matches!(tui.handle_bytes(b"\x1b").unwrap(), TuiOutcome::Redraw(_)));
+        assert!(tui.search_query.is_empty());
+
+        // Toggle help overlay on and off
+        let help_out = tui.handle_bytes(b"?").unwrap();
+        assert!(matches!(help_out, TuiOutcome::Redraw(_)));
+        assert_eq!(tui.mode, ViewMode::Help);
+        assert!(matches!(tui.handle_bytes(b"?").unwrap(), TuiOutcome::Redraw(_)));
+        assert_eq!(tui.mode, ViewMode::Normal);
+
+        // Esc with no active search quits cleanly
+        assert!(matches!(tui.handle_bytes(b"\x1b").unwrap(), TuiOutcome::Quit(_)));
     }
 }
