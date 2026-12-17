@@ -1,3 +1,4 @@
+use crate::plan::{filter_plan_for_view, list_projects};
 use anyhow::Result;
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -27,6 +28,11 @@ pub enum InputAction {
     StartSearch,
     NextMatch,
     PrevMatch,
+    FilterAll,
+    FilterOpen,
+    CycleProject,
+    NextView,
+    PrevView,
     ToggleHelp,
     Escape,
 }
@@ -36,7 +42,15 @@ pub enum TuiOutcome {
     Ignored,
     Redraw(Vec<u8>),
     Refresh,
+    SwitchView(String),
     Quit(Vec<u8>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FilterMode {
+    All,
+    OpenOnly,
+    Project(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,34 +87,74 @@ impl Write for BufferWriter {
 pub struct PlanTui {
     terminal: Terminal<CrosstermBackend<BufferWriter>>,
     writer: BufferWriter,
+    raw_content: String,
     content: String,
     width: u16,
     height: u16,
     scroll: u16,
     mode: ViewMode,
+    filter: FilterMode,
+    views: Vec<String>,
+    active_view_idx: usize,
     search_query: String,
     match_lines: Vec<usize>,
     current_match: Option<usize>,
 }
 
 impl PlanTui {
+    #[cfg(test)]
     pub fn new(content: String, cols: u16, rows: u16) -> Result<Self> {
+        Self::new_with_views(content, cols, rows, Vec::new(), None)
+    }
+
+    pub fn new_with_views(
+        content: String,
+        cols: u16,
+        rows: u16,
+        views: Vec<String>,
+        initial_view: Option<&str>,
+    ) -> Result<Self> {
         let width = cols.max(20);
         let height = rows.max(6);
         let writer = BufferWriter::default();
         let terminal = build_terminal(writer.clone(), width, height)?;
+        let active_view_idx = initial_view
+            .and_then(|v| views.iter().position(|item| item.eq_ignore_ascii_case(v)))
+            .unwrap_or(0);
         Ok(Self {
             terminal,
             writer,
+            raw_content: content.clone(),
             content,
             width,
             height,
             scroll: 0,
             mode: ViewMode::Normal,
+            filter: FilterMode::All,
+            views,
+            active_view_idx,
             search_query: String::new(),
             match_lines: Vec::new(),
             current_match: None,
         })
+    }
+
+    /// Update the available multi-user views (keeps current selection aligned if still present).
+    pub fn set_views(&mut self, views: Vec<String>, current_view: Option<&str>) {
+        self.views = views;
+        if let Some(cur) = current_view {
+            if let Some(pos) = self
+                .views
+                .iter()
+                .position(|item| item.eq_ignore_ascii_case(cur))
+            {
+                self.active_view_idx = pos;
+                return;
+            }
+        }
+        if self.active_view_idx >= self.views.len() {
+            self.active_view_idx = 0;
+        }
     }
 
     /// Enter alternate screen and render the initial frame.
@@ -116,11 +170,33 @@ impl PlanTui {
         LEAVE_ALT_SCREEN.to_vec()
     }
 
-    /// Update the cached plan text, refresh search matches, and clamp scroll offset.
+    /// Update the cached plan text, reapply active filter, refresh search matches, and clamp scroll offset.
     pub fn set_content(&mut self, content: String) {
-        self.content = content;
+        self.raw_content = content;
+        self.rebuild_filtered_content(false);
+    }
+
+    fn rebuild_filtered_content(&mut self, reset_scroll: bool) {
+        self.content = match &self.filter {
+            FilterMode::All => self.raw_content.clone(),
+            FilterMode::OpenOnly => filter_plan_for_view(&self.raw_content, true, None),
+            FilterMode::Project(proj) => {
+                filter_plan_for_view(&self.raw_content, false, Some(proj))
+            }
+        };
+        if reset_scroll {
+            self.scroll = 0;
+        }
         self.recompute_matches(false);
         self.clamp_scroll();
+    }
+
+    fn filter_badge(&self) -> String {
+        match &self.filter {
+            FilterMode::All => "ALL".to_string(),
+            FilterMode::OpenOnly => "OPEN".to_string(),
+            FilterMode::Project(p) => format!("PROJ: {p}"),
+        }
     }
 
     /// Resize the viewport cleanly and return a full redraw.
@@ -226,11 +302,77 @@ impl PlanTui {
                     self.match_lines.clear();
                     self.current_match = None;
                     Ok(TuiOutcome::Redraw(self.render()?))
+                } else if self.filter != FilterMode::All {
+                    self.filter = FilterMode::All;
+                    self.rebuild_filtered_content(true);
+                    Ok(TuiOutcome::Redraw(self.render()?))
                 } else {
                     Ok(TuiOutcome::Quit(self.leave()))
                 }
             }
             InputAction::Refresh => Ok(TuiOutcome::Refresh),
+            InputAction::FilterAll => {
+                if self.filter != FilterMode::All {
+                    self.filter = FilterMode::All;
+                    self.rebuild_filtered_content(true);
+                    Ok(TuiOutcome::Redraw(self.render()?))
+                } else {
+                    Ok(TuiOutcome::Ignored)
+                }
+            }
+            InputAction::FilterOpen => {
+                self.filter = if self.filter == FilterMode::OpenOnly {
+                    FilterMode::All
+                } else {
+                    FilterMode::OpenOnly
+                };
+                self.rebuild_filtered_content(true);
+                Ok(TuiOutcome::Redraw(self.render()?))
+            }
+            InputAction::CycleProject => {
+                let projects = list_projects(&self.raw_content);
+                if projects.is_empty() {
+                    return Ok(TuiOutcome::Ignored);
+                }
+                self.filter = match &self.filter {
+                    FilterMode::Project(cur) => {
+                        match projects.iter().position(|p| p.eq_ignore_ascii_case(cur)) {
+                            Some(idx) if idx + 1 < projects.len() => {
+                                FilterMode::Project(projects[idx + 1].clone())
+                            }
+                            _ => FilterMode::All,
+                        }
+                    }
+                    _ => FilterMode::Project(projects[0].clone()),
+                };
+                self.rebuild_filtered_content(true);
+                Ok(TuiOutcome::Redraw(self.render()?))
+            }
+            InputAction::NextView => {
+                if self.views.len() > 1 {
+                    self.active_view_idx = (self.active_view_idx + 1) % self.views.len();
+                    self.filter = FilterMode::All;
+                    self.scroll = 0;
+                    Ok(TuiOutcome::SwitchView(
+                        self.views[self.active_view_idx].clone(),
+                    ))
+                } else {
+                    Ok(TuiOutcome::Ignored)
+                }
+            }
+            InputAction::PrevView => {
+                if self.views.len() > 1 {
+                    self.active_view_idx =
+                        (self.active_view_idx + self.views.len() - 1) % self.views.len();
+                    self.filter = FilterMode::All;
+                    self.scroll = 0;
+                    Ok(TuiOutcome::SwitchView(
+                        self.views[self.active_view_idx].clone(),
+                    ))
+                } else {
+                    Ok(TuiOutcome::Ignored)
+                }
+            }
             InputAction::StartSearch => {
                 self.mode = ViewMode::Search;
                 self.search_query.clear();
@@ -378,13 +520,19 @@ impl PlanTui {
         let scroll = self.scroll;
         let mode = self.mode;
 
-        let title = header_summary(&self.content);
+        let title = header_summary(&self.raw_content);
+        let filter_badge = self.filter_badge();
+        let is_filtered = self.filter != FilterMode::All;
+        let has_multi_views = self.views.len() > 1;
+        let views_snapshot = self.views.clone();
+        let active_view_idx = self.active_view_idx;
         let pos_label = if max_scroll == 0 {
-            "ALL".to_string()
+            filter_badge.clone()
         } else {
             let pct = ((scroll as usize) * 100) / (max_scroll as usize).max(1);
             format!(
-                "{}-{}/{} ({}%)",
+                "{} · {}-{}/{} ({}%)",
+                filter_badge,
                 scroll as usize + 1,
                 ((scroll as usize) + body_h).min(total_wrapped),
                 total_wrapped,
@@ -437,13 +585,20 @@ impl PlanTui {
                     ),
                 ])
             }
-            _ => Line::from(Span::styled(
-                format!(
-                    " j/k ↑/↓ scroll · / search · ? help · r refresh · q quit   [{}]",
-                    pos_label
-                ),
-                Style::default().fg(Color::DarkGray),
-            )),
+            _ => {
+                let nav_hint = if has_multi_views {
+                    format!(
+                        " j/k scroll · Tab view · a/o/p filter · / search · ? help · q quit   [{}]",
+                        pos_label
+                    )
+                } else {
+                    format!(
+                        " j/k ↑/↓ scroll · a/o/p filter · / search · ? help · r refresh · q quit   [{}]",
+                        pos_label
+                    )
+                };
+                Line::from(Span::styled(nav_hint, Style::default().fg(Color::DarkGray)))
+            }
         };
 
         self.terminal.draw(|frame| {
@@ -457,15 +612,50 @@ impl PlanTui {
                 ])
                 .split(area);
 
-            let header = Paragraph::new(Line::from(vec![
-                Span::styled(
-                    " dotplan ",
+            let mut header_spans = vec![Span::styled(
+                " dotplan ",
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            )];
+
+            if views_snapshot.len() > 1 {
+                header_spans.push(Span::styled("· ", Style::default().fg(Color::DarkGray)));
+                for (idx, handle) in views_snapshot.iter().enumerate() {
+                    if idx > 0 {
+                        header_spans.push(Span::raw(" "));
+                    }
+                    if idx == active_view_idx {
+                        header_spans.push(Span::styled(
+                            format!("[{handle}]"),
+                            Style::default()
+                                .fg(Color::Yellow)
+                                .add_modifier(Modifier::BOLD),
+                        ));
+                    } else {
+                        header_spans.push(Span::styled(
+                            handle.clone(),
+                            Style::default().fg(Color::DarkGray),
+                        ));
+                    }
+                }
+            } else {
+                header_spans.push(Span::styled(
+                    title.clone(),
+                    Style::default().fg(Color::DarkGray),
+                ));
+            }
+
+            if is_filtered {
+                header_spans.push(Span::styled(
+                    format!("  [{}]", filter_badge),
                     Style::default()
-                        .fg(Color::Cyan)
+                        .fg(Color::Yellow)
                         .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(title, Style::default().fg(Color::DarkGray)),
-            ]));
+                ));
+            }
+
+            let header = Paragraph::new(Line::from(header_spans));
             frame.render_widget(header, chunks[0]);
 
             let body = Paragraph::new(styled_lines)
@@ -513,8 +703,8 @@ impl PlanTui {
 }
 
 fn render_help_overlay(frame: &mut ratatui::Frame<'_>, area: Rect) {
-    let popup_w = area.width.saturating_sub(2).clamp(20, 50);
-    let popup_h = area.height.saturating_sub(2).clamp(6, 13);
+    let popup_w = area.width.saturating_sub(2).clamp(20, 56);
+    let popup_h = area.height.saturating_sub(2).clamp(6, 15);
     let x = area.x + area.width.saturating_sub(popup_w) / 2;
     let y = area.y + area.height.saturating_sub(popup_h) / 2;
     let rect = Rect::new(x, y, popup_w, popup_h);
@@ -532,12 +722,16 @@ fn render_help_overlay(frame: &mut ratatui::Frame<'_>, area: Rect) {
             Span::raw("Scroll page up / down"),
         ]),
         Line::from(vec![
-            Span::styled("  u / d          ", key_style),
-            Span::raw("Scroll half-page up / down"),
+            Span::styled("  u / d, g / G   ", key_style),
+            Span::raw("Half-page or top / bottom"),
         ]),
         Line::from(vec![
-            Span::styled("  g / G          ", key_style),
-            Span::raw("Jump to top / bottom"),
+            Span::styled("  a / o / p      ", key_style),
+            Span::raw("Filter: All / Open (-) / Project"),
+        ]),
+        Line::from(vec![
+            Span::styled("  Tab / ← →      ", key_style),
+            Span::raw("Switch member (.plans/ mode)"),
         ]),
         Line::from(vec![
             Span::styled("  /              ", key_style),
@@ -553,7 +747,7 @@ fn render_help_overlay(frame: &mut ratatui::Frame<'_>, area: Rect) {
         ]),
         Line::from(vec![
             Span::styled("  ? / Esc        ", key_style),
-            Span::raw("Toggle help / clear search"),
+            Span::raw("Toggle help / clear filter/search"),
         ]),
         Line::from(vec![
             Span::styled("  q / Ctrl+C     ", key_style),
@@ -752,6 +946,9 @@ pub fn parse_input(data: &[u8]) -> InputAction {
         return match data {
             b"\x1b[A" | b"\x1bOA" => InputAction::ScrollUp(1),
             b"\x1b[B" | b"\x1bOB" => InputAction::ScrollDown(1),
+            b"\x1b[C" | b"\x1bOC" => InputAction::NextView,
+            b"\x1b[D" | b"\x1bOD" => InputAction::PrevView,
+            b"\x1b[Z" => InputAction::PrevView,
             b"\x1b[5~" => InputAction::PageUp,
             b"\x1b[6~" => InputAction::PageDown,
             b"\x1b[H" | b"\x1b[1~" | b"\x1bOH" => InputAction::Top,
@@ -771,6 +968,10 @@ pub fn parse_input(data: &[u8]) -> InputAction {
         b'g' => InputAction::Top,
         b'G' => InputAction::Bottom,
         b'r' | b'R' | 0x0c => InputAction::Refresh,
+        b'a' => InputAction::FilterAll,
+        b'o' => InputAction::FilterOpen,
+        b'p' => InputAction::CycleProject,
+        b'\t' => InputAction::NextView,
         b'/' => InputAction::StartSearch,
         b'n' => InputAction::NextMatch,
         b'N' => InputAction::PrevMatch,
@@ -877,5 +1078,58 @@ mod tests {
 
         // Esc with no active search quits cleanly
         assert!(matches!(tui.handle_bytes(b"\x1b").unwrap(), TuiOutcome::Quit(_)));
+    }
+
+    #[test]
+    fn supports_filter_hotkeys_and_multi_user_view_switching() {
+        let content = "\
+Login: alice
+Project: Alpha
+Updated: 2026-12-16
+
+Plan:
+[2026-12-16]
+# Alpha
+* Shipped v0.4
+- Polish docs
+
+# Beta
+- Test sensors
+"
+        .to_string();
+
+        let views = vec!["team".to_string(), "alice".to_string(), "bob".to_string()];
+        let mut tui =
+            PlanTui::new_with_views(content, 90, 18, views, Some("team")).unwrap();
+        tui.enter().unwrap();
+
+        // Filter open only (`o`)
+        assert!(matches!(tui.handle_bytes(b"o").unwrap(), TuiOutcome::Redraw(_)));
+        assert_eq!(tui.filter, FilterMode::OpenOnly);
+        assert!(tui.content.contains("- Polish docs"));
+        assert!(!tui.content.contains("* Shipped v0.4"));
+
+        // Cycle project (`p`): Alpha -> Beta -> All
+        assert!(matches!(tui.handle_bytes(b"p").unwrap(), TuiOutcome::Redraw(_)));
+        assert_eq!(tui.filter, FilterMode::Project("Alpha".to_string()));
+        assert!(!tui.content.contains("Test sensors"));
+
+        assert!(matches!(tui.handle_bytes(b"p").unwrap(), TuiOutcome::Redraw(_)));
+        assert_eq!(tui.filter, FilterMode::Project("Beta".to_string()));
+        assert!(tui.content.contains("Test sensors"));
+
+        // Reset with `a`
+        assert!(matches!(tui.handle_bytes(b"a").unwrap(), TuiOutcome::Redraw(_)));
+        assert_eq!(tui.filter, FilterMode::All);
+
+        // Switch multi-user views with Tab and Shift+Tab
+        assert_eq!(
+            tui.handle_bytes(b"\t").unwrap(),
+            TuiOutcome::SwitchView("alice".to_string())
+        );
+        assert_eq!(
+            tui.handle_bytes(b"\x1b[Z").unwrap(),
+            TuiOutcome::SwitchView("team".to_string())
+        );
     }
 }

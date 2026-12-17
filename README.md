@@ -23,9 +23,11 @@ One-liner shell script (Linux x86_64/ARM64 & macOS, verifies SHA256):
 curl -fsSL https://dotplan.sh/install.sh | sh
 ```
 
-Or install via Cargo (`crates.io`):
+Or install via Cargo (`crates.io`) or `cargo-binstall` (zero-compile prebuilt binary):
 
 ```bash
+cargo binstall dotplan
+# or compile from source:
 cargo install dotplan
 ```
 
@@ -46,9 +48,12 @@ Or run `dotplan init` interactively without flags.
 
 ### Daily Authoring
 
+Short single-letter aliases are built in for fast muscle memory: `d` (`done`), `t` (`todo`), `f` (`fix`), `n` (`note`), `p` (`project`), `s` (`status`), and `l` (`log`). Pass `-` as the message to pipe from stdin.
+
 ```bash
 # Log completed work (* )
 dotplan done "Flashed firmware and verified UART output"
+dotplan d "Shipped v0.4" -p
 
 # Log an open / broken / next-up item (- )
 dotplan todo "Measure power draw under peak load"
@@ -57,6 +62,17 @@ dotplan todo "Measure power draw under peak load"
 dotplan fix "Fixed I2C pull-up resistor value"
 dotplan fix
 
+# Log a Carmack-style prose reflection note (no bullet prefix)
+dotplan note "Moving to ring-buffered DMA cut interrupt jitter in half."
+
+# Instant typo recovery & undo (run undo twice to redo)
+dotplan amend "Flashed firmware and verified 115200-baud UART output"
+dotplan undo
+
+# Pull older unfinished (- ) items forward into today, or drop obsolete ones
+dotplan carry            # interactive multi-select (or `dotplan carry --all`)
+dotplan drop             # interactive picker (or `dotplan drop "<match>"`)
+
 # Switch, create, or rename projects interactively (or pass explicit flags)
 dotplan project
 dotplan project "Bench Computer v2"
@@ -64,39 +80,57 @@ dotplan project --rename "Bench Computer v2 (Pi 5)"
 dotplan project --list
 
 # Target a specific project for a single entry without switching the active header
-dotplan done "Shipped v0.2 sorting" --project dotplan -p
+dotplan done "Shipped v0.4 ergonomics" --project dotplan -p
 
 # Open plan.txt in $EDITOR (fallback: vi)
 dotplan edit
 
-# Quick summary of active project, last update, and open `- ` items
-dotplan status
-dotplan status --json
-
-# Filter recent date blocks (weekly standups / changelogs)
-dotplan log --days 7
-dotplan log --days 14 --project dotplan --json
-
-# Export an RSS 2.0 XML feed from plan.txt
+# Quick summary, recent standup log, RSS 2.0 feed, and health diagnostics
+dotplan status [--json]
+dotplan log --days 7 [--project dotplan] [--json]
 dotplan rss --link https://example.com/plan.txt --output ./public/plan.xml
+dotplan doctor [--json]
 
 # Print plan.txt (or structured JSON for scripts/agents)
-dotplan show
-dotplan show --json
+dotplan show [--json]
 
 # Commit and push plan.txt via system git
 dotplan push
 ```
 
-Pass `-p` / `--push` to `done`, `todo`, `fix`, or `project` to immediately run `dotplan push` after updating the file:
+### Shell Completions (with Dynamic Project Names)
 
 ```bash
-dotplan done "Shipped v0.1 release" --push
+# zsh (~/.zshrc)
+eval "$(dotplan completions zsh)"
+
+# bash (~/.bashrc)
+eval "$(dotplan completions bash)"
+
+# fish
+dotplan completions fish | source
 ```
 
-### Global Overrides
+### Built-In Local MCP Server (`dotplan mcp`)
 
-Every CLI command accepts `--config <path>` (or `DOTPLAN_CONFIG`) and `--plan-path <path>` (or `DOTPLAN_PLAN_PATH`) to override `~/.config/dotplan/config.toml`.
+`dotplan` ships a zero-dependency **Model Context Protocol (MCP)** server over `stdio` so Claude Code, Claude Desktop, Gemini CLI, Cursor, Windsurf, or Antigravity can natively read, update, and push your `.plan`:
+
+```json
+{
+  "mcpServers": {
+    "dotplan": {
+      "command": "dotplan",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+Exposed MCP tools: `plan_status`, `plan_show`, `plan_log`, `plan_done`, `plan_todo`, `plan_fix`, `plan_note`, `plan_project`, `plan_push`. Exposed resources: `dotplan://plan.txt` and `dotplan://status`.
+
+### Global Overrides & Repo-Local `.dotplan.toml`
+
+Every CLI command checks `--config <path>` (`DOTPLAN_CONFIG`), then walks upward from your current directory for a repo-local `.dotplan.toml`, then falls back to `~/.config/dotplan/config.toml`. You can also override `plan.txt` directly with `--plan-path <path>` (`DOTPLAN_PLAN_PATH`).
 
 ## Plain-Text Format (`plan.txt`)
 
@@ -151,7 +185,7 @@ If `--source` is omitted, `dotplan serve` uses `plan_path` from your config file
 # Raw plain text (non-interactive / piped)
 ssh -T -p 2222 localhost
 
-# Interactive scrollable TUI (j/k, ↑/↓, PgUp/PgDn, g/G, / search, n/N, ? help, r, q)
+# Interactive scrollable TUI (j/k, ↑/↓, PgUp/PgDn, g/G, a/o/p filters, Tab team view, / search, n/N, ? help, r, q)
 ssh -p 2222 localhost
 ```
 
@@ -203,7 +237,7 @@ docker run -d --name dotplan \
 
 ## Roadmap
 
-See [ROADMAP.md](ROADMAP.md) for upcoming releases and planned features (docs site, one-liner agent installer & `/llms.txt`, post-quantum SSH KEX, and multi-user `.plans/` mode).
+See [ROADMAP.md](ROADMAP.md) for shipped releases and upcoming `v0.5.0` / `v1.0.0` milestones.
 
 ## License
 

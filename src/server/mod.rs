@@ -298,6 +298,49 @@ impl PlanStore {
         }
     }
 
+    async fn list_views(&self) -> Vec<String> {
+        let guard = self.state.read().await;
+        match &*guard {
+            StoreState::Solo(_) => Vec::new(),
+            StoreState::Multi { users, .. } => {
+                let mut views = Vec::with_capacity(users.len() + 1);
+                views.push("team".to_string());
+                views.extend(users.keys().cloned());
+                views
+            }
+        }
+    }
+
+    async fn resolve_initial_view(&self, user: Option<&str>) -> Option<String> {
+        let guard = self.state.read().await;
+        match &*guard {
+            StoreState::Solo(_) => None,
+            StoreState::Multi {
+                users,
+                default_user,
+            } => {
+                let normalized = user
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_ascii_lowercase);
+                if let Some(ref handle) = normalized {
+                    if handle == "team" || handle == "all" {
+                        return Some("team".to_string());
+                    }
+                    if users.contains_key(handle) {
+                        return Some(handle.clone());
+                    }
+                }
+                if let Some(def) = default_user {
+                    if users.contains_key(def) {
+                        return Some(def.clone());
+                    }
+                }
+                Some("team".to_string())
+            }
+        }
+    }
+
     async fn get(&self, user: Option<&str>) -> String {
         let guard = self.state.read().await;
         match &*guard {
@@ -418,6 +461,7 @@ fn render_merged_team_plan(users: &BTreeMap<String, String>) -> String {
 struct ChannelState {
     pty: Option<(u16, u16)>,
     tui: Option<PlanTui>,
+    active_view: Option<String>,
 }
 
 struct ConnectionHandler {
@@ -439,14 +483,23 @@ impl ConnectionHandler {
         session.channel_success(channel)?;
 
         let content = self.store.get(self.username.as_deref()).await;
+        let views = self.store.list_views().await;
+        let initial_view = self.store.resolve_initial_view(self.username.as_deref()).await;
         let pty = self.channels.get(&channel).and_then(|c| c.pty);
 
         if let Some((cols, rows)) = pty {
-            let mut viewer = PlanTui::new(content, cols, rows)?;
+            let mut viewer = PlanTui::new_with_views(
+                content,
+                cols,
+                rows,
+                views,
+                initial_view.as_deref(),
+            )?;
             let frame = viewer.enter()?;
             session.data(channel, frame)?;
             if let Some(state) = self.channels.get_mut(&channel) {
                 state.tui = Some(viewer);
+                state.active_view = initial_view;
             }
         } else {
             session.data(channel, content.into_bytes())?;
@@ -498,6 +551,7 @@ impl Handler for ConnectionHandler {
             ChannelState {
                 pty: None,
                 tui: None,
+                active_view: None,
             },
         );
         reply.accept().await;
@@ -598,11 +652,31 @@ impl Handler for ConnectionHandler {
                 session.data(channel, bytes)?;
             }
             TuiOutcome::Refresh => {
-                let latest = self.store.get(self.username.as_deref()).await;
+                let target = self
+                    .channels
+                    .get(&channel)
+                    .and_then(|c| c.active_view.clone())
+                    .or_else(|| self.username.clone());
+                let latest = self.store.get(target.as_deref()).await;
+                let views = self.store.list_views().await;
                 if let Some(viewer) = self.channels.get_mut(&channel).and_then(|c| c.tui.as_mut()) {
+                    viewer.set_views(views, target.as_deref());
                     viewer.set_content(latest);
                     let frame = viewer.render()?;
                     session.data(channel, frame)?;
+                }
+            }
+            TuiOutcome::SwitchView(view_handle) => {
+                let latest = self.store.get(Some(&view_handle)).await;
+                let views = self.store.list_views().await;
+                if let Some(state) = self.channels.get_mut(&channel) {
+                    state.active_view = Some(view_handle.clone());
+                    if let Some(viewer) = state.tui.as_mut() {
+                        viewer.set_views(views, Some(&view_handle));
+                        viewer.set_content(latest);
+                        let frame = viewer.render()?;
+                        session.data(channel, frame)?;
+                    }
                 }
             }
             TuiOutcome::Quit(leave_bytes) => {

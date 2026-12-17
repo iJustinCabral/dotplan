@@ -1,21 +1,28 @@
+mod completions;
 mod config;
 mod git;
+mod mcp;
 mod plan;
 mod server;
 
 use anyhow::{anyhow, Context, Result};
 use chrono::{Duration as ChronoDuration, Local};
 use clap::{Args, Parser, Subcommand};
-use config::{absolutize, default_config_path, expand_tilde, Config, DEFAULT_COMMIT_PREFIX};
-use dialoguer::{Input, Select};
+use completions::{render_completion_script, ShellKind};
+use config::{
+    absolutize, default_config_path, discover_local_config, expand_tilde, Config, UndoSnapshot,
+    DEFAULT_COMMIT_PREFIX,
+};
+use dialoguer::{Input, MultiSelect, Select};
 use plan::{
-    active_project, add_entry_for_project, filter_log_sections, list_projects, parse_document,
-    parse_open_todos, rename_project, render_log_text, render_rss_feed, resolve_or_add_fix,
-    resolve_todo_at_line, scaffold_plan, update_project, EntryKind,
+    active_project, add_entry_for_project, amend_entry, carry_todos_to_today, filter_log_sections,
+    list_projects, parse_document, parse_open_todos, remove_entry_at_line, rename_project,
+    render_log_text, render_rss_feed, resolve_or_add_fix, resolve_todo_at_line, scaffold_plan,
+    update_project, EntryKind,
 };
 use serde::Serialize;
 use std::fs;
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
@@ -45,24 +52,46 @@ enum Commands {
     Init(InitArgs),
 
     /// Append a completed item (* ) under today's date
+    #[command(alias = "d")]
     Done(EntryArgs),
 
     /// Append an open / broken / next-up item (- ) under today's date
+    #[command(alias = "t")]
     Todo(EntryArgs),
 
     /// Resolve an open item (+ ) in place, or log a standalone fix
+    #[command(alias = "f")]
     Fix(FixArgs),
 
+    /// Append a Carmack-style prose reflection note under today's date
+    #[command(alias = "n")]
+    Note(EntryArgs),
+
+    /// Replace the text of the most recently written entry (preserving its prefix)
+    Amend(AmendArgs),
+
+    /// Restore plan.txt to its exact state before the last dotplan write (run again to redo)
+    Undo,
+
+    /// Carry older unfinished (- ) items forward into today's date block
+    Carry(CarryArgs),
+
+    /// Remove an obsolete open (- ) item from plan.txt
+    Drop(DropArgs),
+
     /// Switch, create, list, or rename projects (interactive picker if no args)
+    #[command(alias = "p")]
     Project(ProjectArgs),
 
     /// Open plan.txt in $EDITOR (fallback: vi)
     Edit,
 
     /// Print a compact summary of the active project, last update, and open `- ` items
+    #[command(alias = "s")]
     Status(StatusArgs),
 
     /// Filter recent date blocks (useful for weekly standups and changelogs)
+    #[command(alias = "l")]
     Log(LogArgs),
 
     /// Export plan.txt date sections as an RSS 2.0 XML feed
@@ -73,6 +102,15 @@ enum Commands {
 
     /// Stage, commit, and push plan.txt via system git
     Push(PushArgs),
+
+    /// Check config, plan.txt health, status_file, and git remote readiness
+    Doctor(DoctorArgs),
+
+    /// Generate shell completion scripts (with dynamic project completion)
+    Completions(CompletionsArgs),
+
+    /// Run built-in local Model Context Protocol (MCP) server over stdio
+    Mcp,
 
     /// Start the read-only SSH server serving plan.txt
     Serve(server::ServeArgs),
@@ -107,7 +145,7 @@ struct InitArgs {
 
 #[derive(Debug, Args)]
 struct EntryArgs {
-    /// Entry message text
+    /// Entry message text (pass `-` to read from stdin)
     message: String,
 
     /// Write this entry under a specific project instead of the active Project: header
@@ -117,6 +155,58 @@ struct EntryArgs {
     /// Immediately commit and push plan.txt via git
     #[arg(short = 'p', long)]
     push: bool,
+}
+
+#[derive(Debug, Args)]
+struct AmendArgs {
+    /// Replacement text for the last written entry (pass `-` to read from stdin)
+    message: String,
+
+    /// Immediately commit and push plan.txt via git
+    #[arg(short = 'p', long)]
+    push: bool,
+}
+
+#[derive(Debug, Args)]
+struct CarryArgs {
+    /// Carry all older open `- ` items non-interactively
+    #[arg(long)]
+    all: bool,
+
+    /// Filter carried items by project name
+    #[arg(short = 'P', long)]
+    project: Option<String>,
+
+    /// Immediately commit and push plan.txt via git
+    #[arg(short = 'p', long)]
+    push: bool,
+}
+
+#[derive(Debug, Args)]
+struct DropArgs {
+    /// Text matching an open `- ` item to remove (omit to choose interactively)
+    message: Option<String>,
+
+    /// Restrict match/picker to a specific project
+    #[arg(short = 'P', long)]
+    project: Option<String>,
+
+    /// Immediately commit and push plan.txt via git
+    #[arg(short = 'p', long)]
+    push: bool,
+}
+
+#[derive(Debug, Args)]
+struct DoctorArgs {
+    /// Output diagnostic checks as structured JSON
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct CompletionsArgs {
+    /// Target shell (zsh, bash, or fish)
+    shell: ShellKind,
 }
 
 #[derive(Debug, Args)]
@@ -226,6 +316,10 @@ fn run() -> Result<()> {
 
     match cli.command {
         Commands::Serve(args) => cmd_serve(cli.config.as_deref(), plan_override, args),
+        Commands::Completions(args) => {
+            print!("{}", render_completion_script(args.shell));
+            Ok(())
+        }
         cmd => {
             let config_path = resolve_config_path(cli.config.as_deref())?;
             match cmd {
@@ -246,7 +340,19 @@ fn run() -> Result<()> {
                     args.project.as_deref(),
                     args.push,
                 ),
+                Commands::Note(args) => cmd_add_entry(
+                    &config_path,
+                    plan_override,
+                    EntryKind::Note,
+                    &args.message,
+                    args.project.as_deref(),
+                    args.push,
+                ),
                 Commands::Fix(args) => cmd_fix(&config_path, plan_override, args),
+                Commands::Amend(args) => cmd_amend(&config_path, plan_override, args),
+                Commands::Undo => cmd_undo(&config_path, plan_override),
+                Commands::Carry(args) => cmd_carry(&config_path, plan_override, args),
+                Commands::Drop(args) => cmd_drop(&config_path, plan_override, args),
                 Commands::Project(args) => cmd_project(&config_path, plan_override, args),
                 Commands::Edit => cmd_edit(&config_path, plan_override),
                 Commands::Status(args) => cmd_status(&config_path, plan_override, args),
@@ -256,7 +362,9 @@ fn run() -> Result<()> {
                 Commands::Push(args) => {
                     cmd_push(&config_path, plan_override, args.message.as_deref())
                 }
-                Commands::Serve(_) => unreachable!(),
+                Commands::Doctor(args) => cmd_doctor(&config_path, plan_override, args),
+                Commands::Mcp => mcp::run_mcp(&config_path, plan_override),
+                Commands::Serve(_) | Commands::Completions(_) => unreachable!(),
             }
         }
     }
@@ -265,8 +373,31 @@ fn run() -> Result<()> {
 fn resolve_config_path(explicit: Option<&Path>) -> Result<PathBuf> {
     match explicit {
         Some(path) => Ok(expand_tilde(path)),
-        None => default_config_path(),
+        None => {
+            if let Some(local) = discover_local_config() {
+                Ok(local)
+            } else {
+                default_config_path()
+            }
+        }
     }
+}
+
+fn resolve_message_input(raw: &str) -> Result<String> {
+    let text = if raw == "-" {
+        let mut buf = String::new();
+        io::stdin()
+            .read_to_string(&mut buf)
+            .context("failed to read entry message from stdin")?;
+        buf
+    } else {
+        raw.to_string()
+    };
+    let trimmed = text.trim().to_string();
+    if trimmed.is_empty() {
+        return Err(anyhow!("entry message cannot be empty"));
+    }
+    Ok(trimmed)
 }
 
 fn load_effective_config(config_path: &Path, plan_override: Option<PathBuf>) -> Result<Config> {
@@ -451,7 +582,19 @@ fn read_plan(plan_path: &Path) -> Result<String> {
     })
 }
 
-fn write_plan(plan_path: &Path, content: &str) -> Result<()> {
+fn write_plan_with_undo(
+    config_path: &Path,
+    plan_path: &Path,
+    previous: &str,
+    content: &str,
+    last_entry_line: Option<String>,
+) -> Result<()> {
+    let snapshot = UndoSnapshot {
+        plan_path: plan_path.to_path_buf(),
+        previous_content: previous.to_string(),
+        last_entry_line,
+    };
+    let _ = snapshot.save(config_path);
     fs::write(plan_path, content)
         .with_context(|| format!("failed to write plan file at {}", plan_path.display()))
 }
@@ -483,20 +626,262 @@ fn cmd_add_entry(
     target_project: Option<&str>,
     push: bool,
 ) -> Result<()> {
-    let trimmed = message.trim();
-    if trimmed.is_empty() {
-        return Err(anyhow!("entry message cannot be empty"));
-    }
+    let trimmed = resolve_message_input(message)?;
 
     let cfg = load_effective_config(config_path, plan_override)?;
     let existing = read_plan(&cfg.plan_path)?;
     let today = today_iso();
-    let updated = add_entry_for_project(&existing, kind, trimmed, &today, target_project);
-    write_plan(&cfg.plan_path, &updated)?;
+    let updated = add_entry_for_project(&existing, kind, &trimmed, &today, target_project);
+    let entry_line = format!("{}{}", kind.prefix(), trimmed);
+    write_plan_with_undo(
+        config_path,
+        &cfg.plan_path,
+        &existing,
+        &updated,
+        Some(entry_line.clone()),
+    )?;
 
-    println!("{}{}", kind.prefix(), trimmed);
+    println!("{entry_line}");
 
     if push {
+        let res = git::push_plan(&cfg.plan_path, &cfg.commit_prefix, &today, None)?;
+        println!("Pushed ({})", res.commit_message);
+    }
+
+    Ok(())
+}
+
+fn cmd_amend(
+    config_path: &Path,
+    plan_override: Option<PathBuf>,
+    args: AmendArgs,
+) -> Result<()> {
+    let trimmed = resolve_message_input(&args.message)?;
+    let cfg = load_effective_config(config_path, plan_override)?;
+    let existing = read_plan(&cfg.plan_path)?;
+    let today = today_iso();
+
+    let target_line = UndoSnapshot::load(config_path)
+        .filter(|snap| snap.plan_path == cfg.plan_path)
+        .and_then(|snap| snap.last_entry_line);
+
+    let (updated, new_line) =
+        amend_entry(&existing, target_line.as_deref(), &trimmed, &today)
+            .map_err(|msg| anyhow!(msg))?;
+
+    write_plan_with_undo(
+        config_path,
+        &cfg.plan_path,
+        &existing,
+        &updated,
+        Some(new_line.clone()),
+    )?;
+
+    println!("{new_line}");
+
+    if args.push {
+        let res = git::push_plan(&cfg.plan_path, &cfg.commit_prefix, &today, None)?;
+        println!("Pushed ({})", res.commit_message);
+    }
+
+    Ok(())
+}
+
+fn cmd_undo(config_path: &Path, plan_override: Option<PathBuf>) -> Result<()> {
+    let cfg = load_effective_config(config_path, plan_override)?;
+    let snapshot = UndoSnapshot::load(config_path).ok_or_else(|| {
+        anyhow!("no undo snapshot found (nothing written by dotplan yet)")
+    })?;
+
+    if snapshot.plan_path != cfg.plan_path {
+        return Err(anyhow!(
+            "last undo snapshot belongs to {}, not {}",
+            snapshot.plan_path.display(),
+            cfg.plan_path.display()
+        ));
+    }
+
+    let current = read_plan(&cfg.plan_path)?;
+    write_plan_with_undo(
+        config_path,
+        &cfg.plan_path,
+        &current,
+        &snapshot.previous_content,
+        None,
+    )?;
+    println!("Restored {} to previous state", cfg.plan_path.display());
+    Ok(())
+}
+
+fn cmd_carry(
+    config_path: &Path,
+    plan_override: Option<PathBuf>,
+    args: CarryArgs,
+) -> Result<()> {
+    let cfg = load_effective_config(config_path, plan_override)?;
+    let existing = read_plan(&cfg.plan_path)?;
+    let today = today_iso();
+
+    let mut older: Vec<_> = parse_open_todos(&existing)
+        .into_iter()
+        .filter(|item| item.date.as_deref().is_some_and(|d| d < today.as_str()))
+        .collect();
+
+    if let Some(proj_filter) = args
+        .project
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        older.retain(|item| {
+            item.project
+                .as_deref()
+                .is_some_and(|p| p.eq_ignore_ascii_case(proj_filter))
+        });
+    }
+
+    if older.is_empty() {
+        println!("(no older open `- ` items to carry forward)");
+        return Ok(());
+    }
+
+    let selected_indices: Vec<usize> = if args.all {
+        older.iter().map(|i| i.line_index).collect()
+    } else if !io::stdin().is_terminal() {
+        return Err(anyhow!(
+            "stdin is not a TTY; pass `--all` to carry all older open items non-interactively: `dotplan carry --all`"
+        ));
+    } else {
+        let labels: Vec<String> = older
+            .iter()
+            .map(|item| match (&item.date, &item.project) {
+                (Some(date), Some(proj)) => format!("[{} · {}] {}", date, proj, item.text),
+                (Some(date), None) => format!("[{}] {}", date, item.text),
+                (None, Some(proj)) => format!("[{}] {}", proj, item.text),
+                (None, None) => item.text.clone(),
+            })
+            .collect();
+        let defaults = vec![true; labels.len()];
+        let chosen = MultiSelect::new()
+            .with_prompt("Select older open `- ` items to carry into today (Space to toggle, Enter to confirm)")
+            .items(&labels)
+            .defaults(&defaults)
+            .interact()
+            .context("failed to read carry selection")?;
+
+        if chosen.is_empty() {
+            println!("No items carried.");
+            return Ok(());
+        }
+        chosen.into_iter().map(|idx| older[idx].line_index).collect()
+    };
+
+    let count = selected_indices.len();
+    let updated = carry_todos_to_today(&existing, &selected_indices, &today);
+    write_plan_with_undo(config_path, &cfg.plan_path, &existing, &updated, None)?;
+    println!(
+        "Carried {} open item{} into [{}]",
+        count,
+        if count == 1 { "" } else { "s" },
+        today
+    );
+
+    if args.push {
+        let res = git::push_plan(&cfg.plan_path, &cfg.commit_prefix, &today, None)?;
+        println!("Pushed ({})", res.commit_message);
+    }
+
+    Ok(())
+}
+
+fn cmd_drop(
+    config_path: &Path,
+    plan_override: Option<PathBuf>,
+    args: DropArgs,
+) -> Result<()> {
+    let cfg = load_effective_config(config_path, plan_override)?;
+    let existing = read_plan(&cfg.plan_path)?;
+    let today = today_iso();
+
+    let mut open = parse_open_todos(&existing);
+    if let Some(proj_filter) = args
+        .project
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        open.retain(|item| {
+            item.project
+                .as_deref()
+                .is_some_and(|p| p.eq_ignore_ascii_case(proj_filter))
+        });
+    }
+
+    if open.is_empty() {
+        return Err(anyhow!("no open `- ` items found in {}", cfg.plan_path.display()));
+    }
+
+    let chosen = if let Some(query) = args.message {
+        let needle = query.trim();
+        if needle.is_empty() {
+            return Err(anyhow!("drop match text cannot be empty"));
+        }
+        let needle_lower = needle.to_ascii_lowercase();
+        let exact: Vec<_> = open
+            .iter()
+            .filter(|i| i.text.eq_ignore_ascii_case(needle))
+            .collect();
+        if exact.len() == 1 {
+            exact[0].clone()
+        } else {
+            let partial: Vec<_> = open
+                .iter()
+                .filter(|i| i.text.to_ascii_lowercase().contains(&needle_lower))
+                .collect();
+            match partial.len() {
+                0 => return Err(anyhow!("no open `- ` item matched `{needle}`")),
+                1 => partial[0].clone(),
+                n => {
+                    let preview: Vec<String> = partial
+                        .iter()
+                        .take(5)
+                        .map(|i| format!("  - {}", i.text))
+                        .collect();
+                    return Err(anyhow!(
+                        "{n} open items matched `{needle}`; be more specific:\n{}",
+                        preview.join("\n")
+                    ));
+                }
+            }
+        }
+    } else if !io::stdin().is_terminal() {
+        return Err(anyhow!(
+            "stdin is not a TTY; pass match text explicitly: `dotplan drop \"<text>\"`"
+        ));
+    } else {
+        let labels: Vec<String> = open
+            .iter()
+            .map(|item| match (&item.date, &item.project) {
+                (Some(date), Some(proj)) => format!("[{} · {}] {}", date, proj, item.text),
+                (Some(date), None) => format!("[{}] {}", date, item.text),
+                (None, Some(proj)) => format!("[{}] {}", proj, item.text),
+                (None, None) => item.text.clone(),
+            })
+            .collect();
+        let selection = Select::new()
+            .with_prompt("Select open `- ` item to drop")
+            .items(&labels)
+            .default(0)
+            .interact()
+            .context("failed to read drop selection")?;
+        open[selection].clone()
+    };
+
+    let updated = remove_entry_at_line(&existing, chosen.line_index, &today);
+    write_plan_with_undo(config_path, &cfg.plan_path, &existing, &updated, None)?;
+    println!("Dropped: - {}", chosen.text);
+
+    if args.push {
         let res = git::push_plan(&cfg.plan_path, &cfg.commit_prefix, &today, None)?;
         println!("Pushed ({})", res.commit_message);
     }
@@ -519,8 +904,15 @@ fn cmd_fix(
         let existing = read_plan(&cfg.plan_path)?;
         let today = today_iso();
         let updated = resolve_or_add_fix(&existing, trimmed, &today, args.project.as_deref());
-        write_plan(&cfg.plan_path, &updated)?;
-        println!("+ {}", trimmed);
+        let entry_line = format!("+ {}", trimmed);
+        write_plan_with_undo(
+            config_path,
+            &cfg.plan_path,
+            &existing,
+            &updated,
+            Some(entry_line.clone()),
+        )?;
+        println!("{entry_line}");
 
         if args.push {
             let res = git::push_plan(&cfg.plan_path, &cfg.commit_prefix, &today, None)?;
@@ -586,8 +978,15 @@ fn cmd_fix(
 
     let today = today_iso();
     let updated = resolve_todo_at_line(&existing, open[selection].line_index, &final_msg, &today);
-    write_plan(&cfg.plan_path, &updated)?;
-    println!("+ {}", final_msg);
+    let entry_line = format!("+ {}", final_msg);
+    write_plan_with_undo(
+        config_path,
+        &cfg.plan_path,
+        &existing,
+        &updated,
+        Some(entry_line.clone()),
+    )?;
+    println!("{entry_line}");
 
     if args.push {
         let res = git::push_plan(&cfg.plan_path, &cfg.commit_prefix, &today, None)?;
@@ -640,7 +1039,7 @@ fn cmd_project(
         };
 
         let (updated, active_changed) = rename_project(&existing, &old_title, new_trimmed, &today);
-        write_plan(&cfg.plan_path, &updated)?;
+        write_plan_with_undo(config_path, &cfg.plan_path, &existing, &updated, None)?;
         if active_changed {
             write_status_file(&cfg, new_trimmed)?;
         }
@@ -660,7 +1059,7 @@ fn cmd_project(
         }
 
         let updated = update_project(&existing, trimmed, &today);
-        write_plan(&cfg.plan_path, &updated)?;
+        write_plan_with_undo(config_path, &cfg.plan_path, &existing, &updated, None)?;
         write_status_file(&cfg, trimmed)?;
         println!("Project: {}", trimmed);
 
@@ -723,7 +1122,7 @@ fn cmd_project(
             return Err(anyhow!("project name cannot be empty"));
         }
         let updated = update_project(&existing, trimmed, &today);
-        write_plan(&cfg.plan_path, &updated)?;
+        write_plan_with_undo(config_path, &cfg.plan_path, &existing, &updated, None)?;
         write_status_file(&cfg, trimmed)?;
         println!("Project: {}", trimmed);
     } else if rename_idx == Some(selection) {
@@ -748,7 +1147,7 @@ fn cmd_project(
             return Err(anyhow!("new project title cannot be empty"));
         }
         let (updated, active_changed) = rename_project(&existing, old_title, new_trimmed, &today);
-        write_plan(&cfg.plan_path, &updated)?;
+        write_plan_with_undo(config_path, &cfg.plan_path, &existing, &updated, None)?;
         if active_changed {
             write_status_file(&cfg, new_trimmed)?;
         }
@@ -756,7 +1155,7 @@ fn cmd_project(
     } else {
         let chosen = &projects[selection];
         let updated = update_project(&existing, chosen, &today);
-        write_plan(&cfg.plan_path, &updated)?;
+        write_plan_with_undo(config_path, &cfg.plan_path, &existing, &updated, None)?;
         write_status_file(&cfg, chosen)?;
         println!("Project: {}", chosen);
     }
@@ -970,6 +1369,215 @@ fn cmd_push(
     let today = today_iso();
     let res = git::push_plan(&cfg.plan_path, &cfg.commit_prefix, &today, custom_message)?;
     println!("Pushed ({})", res.commit_message);
+    Ok(())
+}
+
+#[derive(Debug, Serialize)]
+struct DoctorReport {
+    ok: bool,
+    config_path: String,
+    config_loaded: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    plan_path: Option<String>,
+    plan_exists: bool,
+    has_plan_header: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    project: Option<String>,
+    projects_count: usize,
+    sections_count: usize,
+    open_todos_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status_file: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    git: Option<git::GitHealth>,
+    warnings: Vec<String>,
+    errors: Vec<String>,
+}
+
+fn cmd_doctor(
+    config_path: &Path,
+    plan_override: Option<PathBuf>,
+    args: DoctorArgs,
+) -> Result<()> {
+    let mut warnings = Vec::new();
+    let mut errors = Vec::new();
+
+    let cfg_res = load_effective_config(config_path, plan_override);
+    let config_loaded = Config::load(config_path).is_ok();
+
+    let (
+        plan_path_str,
+        plan_exists,
+        has_plan_header,
+        project,
+        projects_count,
+        sections_count,
+        open_todos_count,
+        status_file_str,
+        git_health,
+    ) = match cfg_res {
+        Ok(cfg) => {
+            if !config_loaded {
+                warnings.push(format!(
+                    "config not found at {}; using --plan-path override",
+                    config_path.display()
+                ));
+            }
+            let plan_str = cfg.plan_path.display().to_string();
+            let exists = cfg.plan_path.is_file();
+            let mut has_hdr = false;
+            let mut active_proj = None;
+            let mut proj_cnt = 0;
+            let mut sec_cnt = 0;
+            let mut open_cnt = 0;
+
+            if exists {
+                match fs::read_to_string(&cfg.plan_path) {
+                    Ok(content) => {
+                        has_hdr = content
+                            .lines()
+                            .any(|l| l.trim().eq_ignore_ascii_case("plan:"));
+                        if !has_hdr {
+                            warnings.push("plan.txt is missing a `Plan:` section header".to_string());
+                        }
+                        let doc = parse_document(&content);
+                        let open = parse_open_todos(&content);
+                        active_proj = doc.project;
+                        proj_cnt = doc.projects.len();
+                        sec_cnt = doc.sections.len();
+                        open_cnt = open.len();
+                    }
+                    Err(err) => {
+                        errors.push(format!("cannot read {}: {err}", cfg.plan_path.display()));
+                    }
+                }
+            } else {
+                errors.push(format!(
+                    "plan file does not exist at {} (run `dotplan init`)",
+                    cfg.plan_path.display()
+                ));
+            }
+
+            let status_str = cfg.status_file.as_ref().map(|p| {
+                if let Some(parent) = p.parent() {
+                    if !parent.as_os_str().is_empty() && !parent.exists() {
+                        warnings.push(format!(
+                            "status_file parent directory {} does not exist yet",
+                            parent.display()
+                        ));
+                    }
+                }
+                p.display().to_string()
+            });
+
+            let gh = git::inspect_git_repo(&cfg.plan_path);
+            if !gh.in_repo {
+                warnings.push(
+                    gh.detail
+                        .clone()
+                        .unwrap_or_else(|| "plan.txt is not inside a git repository".to_string()),
+                );
+            } else if !gh.remote_configured {
+                warnings.push(
+                    "git repository has no remote configured (`dotplan push` will fail)".to_string(),
+                );
+            }
+
+            (
+                Some(plan_str),
+                exists,
+                has_hdr,
+                active_proj,
+                proj_cnt,
+                sec_cnt,
+                open_cnt,
+                status_str,
+                Some(gh),
+            )
+        }
+        Err(err) => {
+            errors.push(format!("{err:#}"));
+            (None, false, false, None, 0, 0, 0, None, None)
+        }
+    };
+
+    let report = DoctorReport {
+        ok: errors.is_empty(),
+        config_path: config_path.display().to_string(),
+        config_loaded,
+        plan_path: plan_path_str,
+        plan_exists,
+        has_plan_header,
+        project,
+        projects_count,
+        sections_count,
+        open_todos_count,
+        status_file: status_file_str,
+        git: git_health,
+        warnings,
+        errors,
+    };
+
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "[{}] Config: {}",
+            if report.config_loaded { "OK" } else { "WARN" },
+            report.config_path
+        );
+        if let Some(ref p) = report.plan_path {
+            println!(
+                "[{}] Plan file: {} ({} date sections, {} project{}, {} open `- `)",
+                if report.plan_exists && report.has_plan_header {
+                    "OK"
+                } else if report.plan_exists {
+                    "WARN"
+                } else {
+                    "FAIL"
+                },
+                p,
+                report.sections_count,
+                report.projects_count,
+                if report.projects_count == 1 { "" } else { "s" },
+                report.open_todos_count
+            );
+        }
+        if let Some(ref sf) = report.status_file {
+            println!("[OK] Status file: {sf}");
+        }
+        if let Some(ref gh) = report.git {
+            if gh.in_repo {
+                let branch = gh.branch.as_deref().unwrap_or("HEAD");
+                let remote = if gh.remote_configured {
+                    "remote configured"
+                } else {
+                    "no remote"
+                };
+                let dirty = if gh.plan_dirty {
+                    "uncommitted changes"
+                } else {
+                    "clean"
+                };
+                println!(
+                    "[{}] Git: branch `{branch}`, {remote}, plan.txt {dirty}",
+                    if gh.remote_configured { "OK" } else { "WARN" }
+                );
+            } else {
+                println!("[WARN] Git: not inside a git repository");
+            }
+        }
+        for w in &report.warnings {
+            println!("  warn: {w}");
+        }
+        for e in &report.errors {
+            println!("  fail: {e}");
+        }
+    }
+
+    if !report.ok {
+        return Err(anyhow!("doctor detected {} error(s)", report.errors.len()));
+    }
     Ok(())
 }
 

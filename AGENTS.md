@@ -41,15 +41,23 @@ If `--plan-path` does not exist yet, `dotplan init` creates parent directories a
 Always pass explicit arguments so no command prompts interactively:
 
 ```bash
-dotplan done "<completed item>"
-dotplan todo "<open item>"
-dotplan fix "<resolved item>"
-dotplan project "<project name>"
+dotplan done "<completed item>"          # alias: d
+dotplan todo "<open item>"               # alias: t
+dotplan fix "<resolved item>"            # alias: f
+dotplan note "<prose reflection>"        # alias: n
+dotplan amend "<corrected text>"
+dotplan undo
+dotplan carry --all [--project "<name>"]
+dotplan drop "<matching open text>" [--project "<name>"]
+dotplan project "<project name>"         # alias: p
 dotplan project --rename "<new title>" [--from "<old title>"]
 dotplan project --list
-dotplan status [--json]
-dotplan log --days 7 [--project "<name>"] [--json]
+dotplan status [--json]                  # alias: s
+dotplan log --days 7 [--project "<name>"] [--json]  # alias: l
 dotplan rss --link "https://example.com/plan.txt" [--output ./public/plan.xml]
+dotplan doctor [--json]
+dotplan completions <zsh|bash|fish>
+dotplan mcp                              # stdio JSON-RPC 2.0 MCP server
 dotplan show --json
 dotplan push
 ```
@@ -87,8 +95,10 @@ ssh -T -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p 2222 127.0
 ## 5. Architecture Map
 
 - `src/main.rs` — `clap` CLI definition and command dispatch.
-- `src/config.rs` — `~/.config/dotplan/config.toml` resolution, loading, and saving.
-- `src/plan.rs` — Plain-text `plan.txt` parser, lossless editor, JSON model, and unit tests.
-- `src/git.rs` — Thin wrapper around system `git` (`add`, `commit`, `push`).
-- `src/server/mod.rs` — `russh` read-only SSH server, `PlanStore` abstraction, background poller, connection limits.
-- `src/server/tui.rs` — `ratatui` interactive scrollable viewer rendered over SSH channels.
+- `src/config.rs` — `~/.config/dotplan/config.toml` & upward `.dotplan.toml` resolution, loading, saving, and undo snapshots.
+- `src/plan.rs` — Plain-text `plan.txt` parser, lossless editor, filter helpers, JSON/RSS model, and unit tests.
+- `src/git.rs` — Thin wrapper around system `git` (`add`, `commit`, `push`, and `doctor` health inspection).
+- `src/completions.rs` — Dynamic shell completion scripts (`zsh`, `bash`, `fish`).
+- `src/mcp.rs` — Built-in zero-dependency stdio MCP server (`dotplan mcp`).
+- `src/server/mod.rs` — `russh` read-only PQ-SSH server, solo & multi-user `.plans/` `PlanStore`, background poller, connection limits.
+- `src/server/tui.rs` — `ratatui` interactive scrollable viewer with `/` search, `a`/`o`/`p` filters, and `Tab` multi-user view switching.

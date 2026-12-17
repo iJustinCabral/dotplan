@@ -1,10 +1,72 @@
 use anyhow::{anyhow, Context, Result};
+use serde::Serialize;
 use std::path::Path;
 use std::process::Command;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PushResult {
     pub commit_message: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GitHealth {
+    pub in_repo: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    pub remote_configured: bool,
+    pub plan_dirty: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// Non-destructively inspect the Git repository containing `plan_path` for `dotplan doctor`.
+pub fn inspect_git_repo(plan_path: &Path) -> GitHealth {
+    let repo_dir = match plan_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+
+    if !repo_dir.exists() {
+        return GitHealth {
+            in_repo: false,
+            branch: None,
+            remote_configured: false,
+            plan_dirty: false,
+            detail: Some(format!("parent directory {} does not exist", repo_dir.display())),
+        };
+    }
+
+    if run_git(repo_dir, &["rev-parse", "--is-inside-work-tree"]).is_err() {
+        return GitHealth {
+            in_repo: false,
+            branch: None,
+            remote_configured: false,
+            plan_dirty: false,
+            detail: Some(format!("{} is not inside a git repository", repo_dir.display())),
+        };
+    }
+
+    let branch = run_git(repo_dir, &["rev-parse", "--abbrev-ref", "HEAD"])
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let remote_configured = run_git(repo_dir, &["remote"])
+        .ok()
+        .is_some_and(|s| !s.trim().is_empty());
+
+    let plan_arg = plan_path.to_string_lossy().into_owned();
+    let plan_dirty = run_git(repo_dir, &["status", "--porcelain", "--", &plan_arg])
+        .ok()
+        .is_some_and(|s| !s.trim().is_empty());
+
+    GitHealth {
+        in_repo: true,
+        branch,
+        remote_configured,
+        plan_dirty,
+        detail: None,
+    }
 }
 
 /// Stage `plan_path`, commit with `<commit_prefix> update <date>` (or `custom_message`),

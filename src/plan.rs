@@ -254,6 +254,236 @@ pub fn resolve_or_add_fix(
     add_entry_for_project(content, EntryKind::Fix, trimmed, date, target_project)
 }
 
+/// Remove the entry at `line_index` (along with any indented continuation lines) and clean up
+/// any now-empty `# <Project>` or `[YYYY-MM-DD]` headers, bumping `Updated:` to `date`.
+pub fn remove_entry_at_line(content: &str, line_index: usize, date: &str) -> String {
+    let eol = detect_eol(content);
+    let had_trailing_newline = content.ends_with('\n') || content.is_empty();
+    let mut lines = split_lines_lossless(content);
+
+    if line_index < lines.len() {
+        let mut end = line_index + 1;
+        while end < lines.len()
+            && !lines[end].is_empty()
+            && (lines[end].starts_with(' ') || lines[end].starts_with('\t'))
+        {
+            end += 1;
+        }
+        lines.drain(line_index..end);
+        prune_empty_headers(&mut lines);
+    }
+
+    update_updated_header(&mut lines, date);
+    join_lines_lossless(&lines, eol, had_trailing_newline)
+}
+
+/// Move one or more open `- ` items (identified by their line indices in `content`) into `today`'s
+/// date block, preserving each item's `# <Project>` subsection and removing the older copies.
+pub fn carry_todos_to_today(content: &str, line_indices: &[usize], today: &str) -> String {
+    let open = parse_open_todos(content);
+    let mut selected: Vec<OpenTodo> = open
+        .into_iter()
+        .filter(|todo| line_indices.contains(&todo.line_index))
+        .collect();
+    if selected.is_empty() {
+        return content.to_string();
+    }
+
+    // Remove in descending line-index order so earlier indices stay valid.
+    let mut desc_indices: Vec<usize> = selected.iter().map(|t| t.line_index).collect();
+    desc_indices.sort_unstable_by(|a, b| b.cmp(a));
+    desc_indices.dedup();
+
+    let mut updated = content.to_string();
+    for idx in desc_indices {
+        updated = remove_entry_at_line(&updated, idx, today);
+    }
+
+    // Re-insert into today's block in original appearance order.
+    selected.sort_by_key(|t| t.line_index);
+    for todo in selected {
+        updated = add_entry_for_project(
+            &updated,
+            EntryKind::Todo,
+            &todo.text,
+            today,
+            todo.project.as_deref(),
+        );
+    }
+
+    updated
+}
+
+/// Replace the text of an entry in place while preserving its `* ` / `+ ` / `- ` / note prefix,
+/// bumping `Updated:` to `date`. If `target_exact_line` is `Some(line)` and found under `Plan:`,
+/// that exact entry is amended; otherwise the first entry in the newest date block is amended.
+/// Returns `(updated_content, new_exact_line)`.
+pub fn amend_entry(
+    content: &str,
+    target_exact_line: Option<&str>,
+    new_text: &str,
+    date: &str,
+) -> Result<(String, String), String> {
+    let trimmed_new = new_text.trim();
+    if trimmed_new.is_empty() {
+        return Err("replacement entry text cannot be empty".to_string());
+    }
+
+    let eol = detect_eol(content);
+    let had_trailing_newline = content.ends_with('\n') || content.is_empty();
+    let mut lines = split_lines_lossless(content);
+
+    let plan_idx = find_plan_header(&lines)
+        .ok_or_else(|| "no `Plan:` section found in plan.txt".to_string())?;
+
+    let matched_idx = target_exact_line
+        .and_then(|needle| {
+            let trimmed_needle = needle.trim();
+            (plan_idx + 1..lines.len()).find(|&i| lines[i].trim() == trimmed_needle)
+        })
+        .or_else(|| {
+            (plan_idx + 1..lines.len()).find(|&i| {
+                let t = lines[i].trim();
+                !t.is_empty()
+                    && parse_date_header(t).is_none()
+                    && parse_project_header(t).is_none()
+            })
+        })
+        .ok_or_else(|| "no entries found under `Plan:` to amend".to_string())?;
+
+    let kind = line_entry_kind(&lines[matched_idx]);
+    let replacement = format!("{}{}", kind.prefix(), trimmed_new);
+    lines[matched_idx] = replacement.clone();
+    update_updated_header(&mut lines, date);
+
+    Ok((
+        join_lines_lossless(&lines, eol, had_trailing_newline),
+        replacement,
+    ))
+}
+
+/// Render a filtered plain-text view of `plan.txt` for interactive TUI filter modes
+/// (`open_only` keeps only `- ` entries; `project_filter` keeps only entries matching a project).
+/// Preserves the header block (`Login:`, `Project:`, `Team:`, `Members:`, etc.) intact.
+pub fn filter_plan_for_view(
+    content: &str,
+    open_only: bool,
+    project_filter: Option<&str>,
+) -> String {
+    let proj_filter = project_filter.map(str::trim).filter(|s| !s.is_empty());
+    if !open_only && proj_filter.is_none() {
+        return content.to_string();
+    }
+
+    let lines = split_lines_lossless(content);
+    let Some(plan_idx) = find_plan_header(&lines) else {
+        return content.to_string();
+    };
+
+    let doc = parse_document(content);
+    let mut out = String::new();
+    for line in &lines[..=plan_idx] {
+        out.push_str(line);
+        out.push('\n');
+    }
+
+    let mut filtered_sections = Vec::new();
+    for section in doc.sections {
+        let entries: Vec<PlanEntry> = section
+            .entries
+            .into_iter()
+            .filter(|e| {
+                if open_only && e.kind != EntryKind::Todo {
+                    return false;
+                }
+                if let Some(proj) = proj_filter {
+                    let effective = e.project.as_deref().or(doc.project.as_deref());
+                    return effective.is_some_and(|p| p.eq_ignore_ascii_case(proj));
+                }
+                true
+            })
+            .collect();
+        if !entries.is_empty() {
+            filtered_sections.push(PlanSection {
+                date: section.date,
+                entries,
+            });
+        }
+    }
+
+    if filtered_sections.is_empty() {
+        let label = match (open_only, proj_filter) {
+            (true, Some(p)) => format!("(no open `- ` items for project `{}`)\n", p),
+            (true, None) => "(no open `- ` items)\n".to_string(),
+            (false, Some(p)) => format!("(no entries for project `{}`)\n", p),
+            (false, None) => "(plan is empty)\n".to_string(),
+        };
+        out.push_str(&label);
+    } else {
+        out.push_str(&render_log_text(&filtered_sections));
+    }
+
+    out
+}
+
+fn prune_empty_headers(lines: &mut Vec<String>) {
+    let Some(plan_idx) = find_plan_header(lines) else {
+        return;
+    };
+
+    // Pass 1: remove empty `# <Project>` headers.
+    let mut i = plan_idx + 1;
+    while i < lines.len() {
+        if parse_project_header(&lines[i]).is_some() {
+            let mut scan = i + 1;
+            while scan < lines.len() && lines[scan].trim().is_empty() {
+                scan += 1;
+            }
+            let is_empty = scan >= lines.len()
+                || parse_project_header(&lines[scan]).is_some()
+                || parse_date_header(&lines[scan]).is_some();
+            if is_empty {
+                lines.drain(i..scan);
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    // Pass 2: remove empty `[YYYY-MM-DD]` date headers.
+    let mut j = plan_idx + 1;
+    while j < lines.len() {
+        if parse_date_header(&lines[j]).is_some() {
+            let mut scan = j + 1;
+            while scan < lines.len() && lines[scan].trim().is_empty() {
+                scan += 1;
+            }
+            let is_empty = scan >= lines.len() || parse_date_header(&lines[scan]).is_some();
+            if is_empty {
+                lines.drain(j..scan);
+                continue;
+            }
+        }
+        j += 1;
+    }
+
+    // Pass 3: remove leading blank lines directly below `Plan:` and collapse double blanks.
+    while plan_idx + 1 < lines.len() && lines[plan_idx + 1].trim().is_empty() {
+        lines.remove(plan_idx + 1);
+    }
+    let mut k = plan_idx + 1;
+    while k + 1 < lines.len() {
+        if lines[k].trim().is_empty() && lines[k + 1].trim().is_empty() {
+            lines.remove(k + 1);
+        } else {
+            k += 1;
+        }
+    }
+    while lines.len() > plan_idx + 1 && lines.last().is_some_and(|l| l.trim().is_empty()) {
+        lines.pop();
+    }
+}
+
 /// Switch (or set) the active `Project:` header line and bump `Updated:` to `date`.
 ///
 /// If switching to a different project while today's `[date]` block already has ungrouped
@@ -1348,5 +1578,103 @@ Plan:
         let after = add_entry(&starter, EntryKind::Done, "First log entry", "2026-12-15");
         assert!(after.contains("Plan:\n[2026-12-15]\n* First log entry\n"));
         assert!(!after.contains("Plan:\n\n"));
+    }
+
+    #[test]
+    fn removes_dropped_entry_and_prunes_empty_headers() {
+        let sample = "\
+Login: alice
+Project: Alpha
+Updated: 2026-12-15
+
+Plan:
+[2026-12-15]
+# Alpha
+* Shipped v1
+
+# Beta
+- Stale task
+";
+        let open = parse_open_todos(sample);
+        assert_eq!(open.len(), 1);
+        let updated = remove_entry_at_line(sample, open[0].line_index, "2026-12-16");
+        assert!(updated.contains("Updated: 2026-12-16"));
+        assert!(updated.contains("# Alpha\n* Shipped v1"));
+        assert!(!updated.contains("# Beta"));
+        assert!(!updated.contains("Stale task"));
+    }
+
+    #[test]
+    fn carries_older_todos_to_today_preserving_projects() {
+        let sample = "\
+Login: alice
+Project: Alpha
+Updated: 2026-12-14
+
+Plan:
+[2026-12-16]
+# Alpha
+* Built MCP server
+
+[2026-12-14]
+# Alpha
+- Finish docs
+
+# Beta
+- Test hardware rail
+";
+        let open = parse_open_todos(sample);
+        assert_eq!(open.len(), 2);
+        let indices: Vec<usize> = open.iter().map(|t| t.line_index).collect();
+        let carried = carry_todos_to_today(sample, &indices, "2026-12-16");
+        assert!(!carried.contains("[2026-12-14]"));
+        assert!(carried.contains("# Alpha\n* Built MCP server\n- Finish docs"));
+        assert!(carried.contains("# Beta\n- Test hardware rail"));
+    }
+
+    #[test]
+    fn amends_last_entry_preserving_prefix() {
+        let sample = "\
+Login: alice
+Updated: 2026-12-16
+
+Plan:
+[2026-12-16]
+* Shiped v0.4
+- Next item
+";
+        let (amended, new_line) =
+            amend_entry(sample, Some("* Shiped v0.4"), "Shipped v0.4", "2026-12-16").unwrap();
+        assert_eq!(new_line, "* Shipped v0.4");
+        assert!(amended.contains("* Shipped v0.4\n- Next item\n"));
+        assert!(!amended.contains("Shiped"));
+    }
+
+    #[test]
+    fn filters_plan_view_by_open_and_project() {
+        let sample = "\
+Login: alice
+Project: Alpha
+Updated: 2026-12-16
+
+Plan:
+[2026-12-16]
+# Alpha
+* Done work
+- Open alpha task
+
+# Beta
+* Done beta
+- Open beta task
+";
+        let open_only = filter_plan_for_view(sample, true, None);
+        assert!(open_only.contains("- Open alpha task"));
+        assert!(open_only.contains("- Open beta task"));
+        assert!(!open_only.contains("* Done work"));
+
+        let beta_only = filter_plan_for_view(sample, false, Some("beta"));
+        assert!(beta_only.contains("# Beta"));
+        assert!(beta_only.contains("* Done beta"));
+        assert!(!beta_only.contains("Open alpha task"));
     }
 }

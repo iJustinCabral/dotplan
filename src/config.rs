@@ -4,6 +4,61 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub const DEFAULT_COMMIT_PREFIX: &str = "plan:";
+pub const LOCAL_CONFIG_FILENAME: &str = ".dotplan.toml";
+const UNDO_SNAPSHOT_FILENAME: &str = ".dotplan-undo.json";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UndoSnapshot {
+    pub plan_path: PathBuf,
+    pub previous_content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_entry_line: Option<String>,
+}
+
+impl UndoSnapshot {
+    pub fn path_for_config(config_path: &Path) -> PathBuf {
+        match config_path.parent() {
+            Some(dir) if !dir.as_os_str().is_empty() => dir.join(UNDO_SNAPSHOT_FILENAME),
+            _ => PathBuf::from(UNDO_SNAPSHOT_FILENAME),
+        }
+    }
+
+    pub fn load(config_path: &Path) -> Option<Self> {
+        let path = Self::path_for_config(config_path);
+        let raw = fs::read_to_string(path).ok()?;
+        serde_json::from_str(&raw).ok()
+    }
+
+    pub fn save(&self, config_path: &Path) -> Result<()> {
+        let path = Self::path_for_config(config_path);
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).with_context(|| {
+                    format!("failed to create undo snapshot directory {}", parent.display())
+                })?;
+            }
+        }
+        let json = serde_json::to_string_pretty(self)
+            .context("failed to serialize undo snapshot")?;
+        fs::write(&path, json)
+            .with_context(|| format!("failed to write undo snapshot to {}", path.display()))?;
+        Ok(())
+    }
+}
+
+/// Walk upward from the current working directory looking for a repo-local `.dotplan.toml`.
+pub fn discover_local_config() -> Option<PathBuf> {
+    let mut dir = std::env::current_dir().ok()?;
+    loop {
+        let candidate = dir.join(LOCAL_CONFIG_FILENAME);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        if !dir.pop() {
+            return None;
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Config {
@@ -38,8 +93,10 @@ impl Config {
         let mut cfg: Config = toml::from_str(&raw)
             .with_context(|| format!("failed to parse config at {}", path.display()))?;
 
-        cfg.plan_path = expand_tilde(&cfg.plan_path);
-        cfg.status_file = cfg.status_file.map(|p| expand_tilde(&p));
+        cfg.plan_path = resolve_config_relative(path, &cfg.plan_path);
+        cfg.status_file = cfg
+            .status_file
+            .map(|p| resolve_config_relative(path, &p));
         Ok(cfg)
     }
 
@@ -79,6 +136,25 @@ pub fn default_config_path() -> Result<PathBuf> {
     Err(anyhow!(
         "could not determine home or config directory; specify --config explicitly"
     ))
+}
+
+fn resolve_config_relative(config_path: &Path, raw: &Path) -> PathBuf {
+    let expanded = expand_tilde(raw);
+    if expanded.is_absolute() {
+        return expanded;
+    }
+    if config_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n == LOCAL_CONFIG_FILENAME)
+    {
+        if let Some(parent) = config_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                return parent.join(expanded);
+            }
+        }
+    }
+    expanded
 }
 
 /// Expand a leading `~` or `~/` using the current user's home directory.
