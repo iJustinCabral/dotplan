@@ -57,8 +57,9 @@ Living roadmap for upcoming releases, ideas, and open-source milestones.
 
 ---
 
-## Planned (`v0.5.0`) — Git-Native, Zero-Friction Hosting & Remote Agent Loop
+## Planned (`v0.5.0`) — Git-Native, Shareable Cards, Zero-Friction Hosting & Remote Agent Loop
 
+- [ ] **Shareable `.plan` Cards (`dotplan card` + `dotplan.sh/card`):** Export today's build log as a crisp 16:9 1980s CRT terminal image (`P1·GREEN` / `P3·AMBER` / `P4·ICE`) stamped with `ssh <handle>@plan.dotplan.sh · dotplan.sh` for 1-click sharing on X, iMessage, and Discord.
 - [ ] **`dotplan read <url | @handle | gh:user>`:** Open any remote `plan.txt` URL, Finger Ring `@handle`, or GitHub profile `plan.txt` directly in the local `ratatui` TUI with zero SSH server required.
 - [ ] **`dotplan from-git [--since ...]`:** Inspect recent Git commits and promote selected milestones into `* ` / `+ ` entries in `plan.txt` without writing updates twice.
 - [ ] **Opt-In Git Hook (`[plan]`):** Lightweight `post-commit` hook that logs commits tagged with `[plan]` automatically.
