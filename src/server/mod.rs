@@ -93,6 +93,8 @@ impl PlanSource {
     }
 }
 
+const MAX_PLAN_BYTES: usize = 512 * 1024;
+
 async fn fetch_http_cached(
     client: &reqwest::Client,
     url: &str,
@@ -119,21 +121,46 @@ async fn fetch_http_cached(
         return Err(anyhow!("HTTP {status} when fetching {url}"));
     }
 
-    if let Some(etag) = resp.headers().get(ETAG).and_then(|v| v.to_str().ok()) {
-        cache.etag = Some(etag.to_string());
+    if let Some(len) = resp.content_length() {
+        if len > MAX_PLAN_BYTES as u64 {
+            return Err(anyhow!(
+                "response from {url} exceeds max plan size ({len} > {MAX_PLAN_BYTES} bytes)"
+            ));
+        }
     }
-    if let Some(lm) = resp
+
+    let next_etag = resp
+        .headers()
+        .get(ETAG)
+        .and_then(|v| v.to_str().ok())
+        .map(ToOwned::to_owned);
+    let next_last_mod = resp
         .headers()
         .get(LAST_MODIFIED)
         .and_then(|v| v.to_str().ok())
-    {
-        cache.last_modified = Some(lm.to_string());
-    }
+        .map(ToOwned::to_owned);
 
-    let body = resp
-        .text()
+    let bytes = resp
+        .bytes()
         .await
         .with_context(|| format!("failed reading HTTP body from {url}"))?;
+    if bytes.len() > MAX_PLAN_BYTES {
+        return Err(anyhow!(
+            "response from {url} exceeds max plan size ({} > {MAX_PLAN_BYTES} bytes)",
+            bytes.len()
+        ));
+    }
+
+    let body = String::from_utf8(bytes.to_vec())
+        .with_context(|| format!("response from {url} is not valid UTF-8"))?;
+
+    if let Some(etag) = next_etag {
+        cache.etag = Some(etag);
+    }
+    if let Some(lm) = next_last_mod {
+        cache.last_modified = Some(lm);
+    }
+
     Ok(FetchOutcome::Updated(body))
 }
 
@@ -174,68 +201,120 @@ fn load_directory_plans(dir: &Path) -> Result<BTreeMap<String, String>> {
 }
 
 #[derive(Debug, serde::Deserialize)]
+struct DirectoryManifestEntry {
+    handle: String,
+    plan_url: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
 #[serde(untagged)]
 enum ManifestFormat {
+    Directory(Vec<DirectoryManifestEntry>),
     Wrapped { users: BTreeMap<String, String> },
     Flat(BTreeMap<String, String>),
 }
 
-fn resolve_manifest_url(manifest_url: &str, target: &str) -> Result<String> {
-    if target.starts_with("http://") || target.starts_with("https://") {
-        return Ok(target.to_string());
+fn is_valid_handle(handle: &str) -> bool {
+    !handle.is_empty()
+        && handle.len() <= 32
+        && !matches!(handle, "team" | "all" | "ring")
+        && handle
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+}
+
+fn parse_manifest_entries(raw: &str) -> Result<BTreeMap<String, String>> {
+    let parsed: ManifestFormat = serde_json::from_str(raw)?;
+    let raw_pairs: Vec<(String, String)> = match parsed {
+        ManifestFormat::Directory(entries) => entries
+            .into_iter()
+            .map(|e| (e.handle, e.plan_url))
+            .collect(),
+        ManifestFormat::Wrapped { users } => users.into_iter().collect(),
+        ManifestFormat::Flat(users) => users.into_iter().collect(),
+    };
+
+    let mut clean = BTreeMap::new();
+    for (handle, target) in raw_pairs {
+        let key = handle.trim().to_ascii_lowercase();
+        let target = target.trim().to_string();
+        if !is_valid_handle(&key) || target.is_empty() {
+            continue;
+        }
+        clean.insert(key, target);
     }
-    let base = reqwest::Url::parse(manifest_url)
-        .with_context(|| format!("invalid manifest URL {manifest_url}"))?;
-    let joined = base
-        .join(target)
-        .with_context(|| format!("failed resolving {target} relative to {manifest_url}"))?;
-    Ok(joined.into())
+    Ok(clean)
+}
+
+fn resolve_manifest_url(manifest_url: &str, target: &str) -> Result<String> {
+    let url = if target.starts_with("http://") || target.starts_with("https://") {
+        reqwest::Url::parse(target).with_context(|| format!("invalid target URL {target}"))?
+    } else {
+        let base = reqwest::Url::parse(manifest_url)
+            .with_context(|| format!("invalid manifest URL {manifest_url}"))?;
+        base.join(target)
+            .with_context(|| format!("failed resolving {target} relative to {manifest_url}"))?
+    };
+
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(anyhow!("unsupported URL scheme `{}` in manifest", url.scheme()));
+    }
+    Ok(url.into())
+}
+
+#[derive(Debug, Default)]
+struct ManifestPollState {
+    manifest_cache: HttpCacheHeaders,
+    entries: BTreeMap<String, String>,
+    user_caches: HashMap<String, HttpCacheHeaders>,
 }
 
 async fn poll_manifest(
     client: &reqwest::Client,
     manifest_url: &str,
-    caches: &mut HashMap<String, HttpCacheHeaders>,
+    state: &mut ManifestPollState,
     prev_users: &BTreeMap<String, String>,
 ) -> Result<BTreeMap<String, String>> {
-    let resp = client
-        .get(manifest_url)
-        .send()
-        .await
-        .with_context(|| format!("HTTP request failed for manifest {manifest_url}"))?;
-    let status = resp.status();
-    if !status.is_success() {
-        return Err(anyhow!("HTTP {status} when fetching manifest {manifest_url}"));
+    match fetch_http_cached(client, manifest_url, &mut state.manifest_cache).await {
+        Ok(FetchOutcome::Updated(raw)) => {
+            state.entries = parse_manifest_entries(&raw).with_context(|| {
+                format!("failed to parse multi-user JSON manifest from {manifest_url}")
+            })?;
+        }
+        Ok(FetchOutcome::NotModified) => {
+            debug!(manifest = %manifest_url, "manifest unchanged (HTTP 304 Not Modified)");
+        }
+        Err(err) => {
+            if state.entries.is_empty() {
+                return Err(err);
+            }
+            warn!(manifest = %manifest_url, error = %err, "manifest poll failed; using last known member list");
+        }
     }
-    let raw = resp.text().await?;
-    let parsed: ManifestFormat = serde_json::from_str(&raw)
-        .with_context(|| format!("failed to parse multi-user JSON manifest from {manifest_url}"))?;
-    let map = match parsed {
-        ManifestFormat::Wrapped { users } => users,
-        ManifestFormat::Flat(users) => users,
-    };
 
     let mut result = BTreeMap::new();
-    for (handle, target) in map {
-        let key = handle.trim().to_ascii_lowercase();
-        if key.is_empty() {
-            continue;
-        }
-        let url = resolve_manifest_url(manifest_url, target.trim())?;
-        let cache = caches.entry(url.clone()).or_default();
+    for (key, target) in &state.entries {
+        let url = match resolve_manifest_url(manifest_url, target) {
+            Ok(u) => u,
+            Err(err) => {
+                warn!(user = %key, target = %target, error = %err, "skipping invalid manifest URL");
+                continue;
+            }
+        };
+        let cache = state.user_caches.entry(url.clone()).or_default();
         match fetch_http_cached(client, &url, cache).await {
             Ok(FetchOutcome::Updated(text)) => {
-                result.insert(key, text);
+                result.insert(key.clone(), text);
             }
             Ok(FetchOutcome::NotModified) => {
-                if let Some(prev) = prev_users.get(&key) {
-                    result.insert(key, prev.clone());
+                if let Some(prev) = prev_users.get(key) {
+                    result.insert(key.clone(), prev.clone());
                 }
             }
             Err(err) => {
                 warn!(user = %key, url = %url, error = %err, "failed polling user plan; keeping previous copy");
-                if let Some(prev) = prev_users.get(&key) {
-                    result.insert(key, prev.clone());
+                if let Some(prev) = prev_users.get(key) {
+                    result.insert(key.clone(), prev.clone());
                 }
             }
         }
@@ -324,7 +403,7 @@ impl PlanStore {
                     .filter(|s| !s.is_empty())
                     .map(str::to_ascii_lowercase);
                 if let Some(ref handle) = normalized {
-                    if handle == "team" || handle == "all" {
+                    if matches!(handle.as_str(), "team" | "all" | "ring") {
                         return Some("team".to_string());
                     }
                     if users.contains_key(handle) {
@@ -355,7 +434,7 @@ impl PlanStore {
                     .map(str::to_ascii_lowercase);
 
                 if let Some(ref handle) = normalized {
-                    if handle == "team" || handle == "all" {
+                    if matches!(handle.as_str(), "team" | "all" | "ring") {
                         return render_merged_team_plan(users);
                     }
                     if let Some(plan) = users.get(handle) {
@@ -720,7 +799,7 @@ pub async fn run_server(args: ServeArgs) -> Result<()> {
         .context("failed to initialize HTTP client")?;
 
     let mut solo_cache = HttpCacheHeaders::default();
-    let mut multi_caches: HashMap<String, HttpCacheHeaders> = HashMap::new();
+    let mut manifest_state = ManifestPollState::default();
 
     let store = match &source {
         PlanSource::Http(url) => {
@@ -756,7 +835,7 @@ pub async fn run_server(args: ServeArgs) -> Result<()> {
         }
         PlanSource::HttpManifest(url) => {
             let empty = BTreeMap::new();
-            let users = match poll_manifest(&http_client, url, &mut multi_caches, &empty).await {
+            let users = match poll_manifest(&http_client, url, &mut manifest_state, &empty).await {
                 Ok(map) => map,
                 Err(err) => {
                     warn!(error = %err, source = %source_raw, "initial manifest fetch failed");
@@ -806,7 +885,7 @@ pub async fn run_server(args: ServeArgs) -> Result<()> {
                     },
                     PlanSource::HttpManifest(url) => {
                         let prev = store.snapshot_multi().await;
-                        match poll_manifest(&client, url, &mut multi_caches, &prev).await {
+                        match poll_manifest(&client, url, &mut manifest_state, &prev).await {
                             Ok(users) => store.set_multi(users).await,
                             Err(err) => {
                                 warn!(error = %err, source = %source_label, "manifest poll failed; keeping last known good copies");
@@ -1024,5 +1103,41 @@ mod tests {
         assert!(merged.contains("Updated: 2026-12-16"));
         assert!(merged.contains("[2026-12-16]\n# alice · Rover\n* Built chassis\n"));
         assert!(merged.contains("[2026-12-15]\n# bob · Firmware\n- Calibrate IMU\n"));
+
+        let ring = store.get(Some("ring")).await;
+        assert_eq!(ring, merged);
+    }
+
+    #[test]
+    fn parses_directory_json_array_and_validates_handles() {
+        let directory_json = r#"[
+            {"handle": "Justin", "name": "Justin", "plan_url": "https://bytescience.org/plan.txt"},
+            {"handle": "alice-dev", "plan_url": "https://alice.dev/plan.txt"},
+            {"handle": "ring", "plan_url": "https://evil.example/plan.txt"},
+            {"handle": "../bad", "plan_url": "https://evil.example/plan.txt"}
+        ]"#;
+        let parsed = parse_manifest_entries(directory_json).unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(
+            parsed.get("justin").map(String::as_str),
+            Some("https://bytescience.org/plan.txt")
+        );
+        assert_eq!(
+            parsed.get("alice-dev").map(String::as_str),
+            Some("https://alice.dev/plan.txt")
+        );
+        assert!(!parsed.contains_key("ring"));
+
+        // Flat and wrapped objects still work.
+        let flat = r#"{"bob": "https://bob.dev/plan.txt"}"#;
+        assert_eq!(
+            parse_manifest_entries(flat).unwrap().get("bob").map(String::as_str),
+            Some("https://bob.dev/plan.txt")
+        );
+        let wrapped = r#"{"users": {"carol": "carol.txt"}}"#;
+        assert_eq!(
+            parse_manifest_entries(wrapped).unwrap().get("carol").map(String::as_str),
+            Some("carol.txt")
+        );
     }
 }

@@ -53,14 +53,17 @@ Living roadmap for upcoming releases, ideas, and open-source milestones.
 - [x] **Built-In Local MCP Server (`dotplan mcp`):** Zero-dependency Model Context Protocol server over `stdio` JSON-RPC 2.0 so Claude Code, Claude Desktop, Gemini CLI, Cursor, and Antigravity can natively read, update, and push your `.plan`.
 - [x] **Interactive SSH TUI Filters & Team Switching:** `a` (`[ALL]`), `o` (`[OPEN]` `- ` items only), `p` (cycle `# Project`), plus `Tab` / `←` `→` in multi-user `.plans/` mode to switch seamlessly between `@team` and individual members without disconnecting.
 - [x] **`cargo-binstall` Metadata:** Zero-compile binary installs via `cargo binstall dotplan`.
+- [x] **Zero-VPS Finger Ring Hub Support (`v0.4.1`):** `dotplan serve` natively polls `directory.json` arrays (`[{ "handle", "plan_url" }]`) with `ETag 304` caching, 512 KB per-plan caps, handle/URL validation, and `ssh ring@plan.dotplan.sh` community feed alias.
 
 ---
 
-## Planned (`v0.5.0`) — Git-Native & Remote Agent Write Loop
+## Planned (`v0.5.0`) — Git-Native, Zero-Friction Hosting & Remote Agent Loop
 
+- [ ] **`dotplan read <url | @handle | gh:user>`:** Open any remote `plan.txt` URL, Finger Ring `@handle`, or GitHub profile `plan.txt` directly in the local `ratatui` TUI with zero SSH server required.
 - [ ] **`dotplan from-git [--since ...]`:** Inspect recent Git commits and promote selected milestones into `* ` / `+ ` entries in `plan.txt` without writing updates twice.
 - [ ] **Opt-In Git Hook (`[plan]`):** Lightweight `post-commit` hook that logs commits tagged with `[plan]` automatically.
-- [ ] **`dotplan deploy` Config Generator:** Generate tailored `systemd` unit, `docker-compose.yml`, and Ubuntu `ssh.socket` port-2222 override snippets from CLI flags.
+- [ ] **`dotplan deploy` Config Generator & `fly.toml`:** Generate tailored `systemd`, `docker-compose.yml`, Fly.io (`fly.toml`), and safe Ubuntu `ssh.socket` snippets from CLI flags.
+- [ ] **Multi-Arch Container Images on GHCR:** Automated `ghcr.io/<owner>/dotplan` Linux `amd64`/`arm64` images on every tag for 60-second Fly.io / Railway / Docker deploys.
 - [ ] **Key-Authenticated SSH Writes (`dotplan serve --authorized-writers`):** Keep anonymous SSH 100% read-only while allowing authorized Ed25519 keys to run `ssh host done "..."` and commit straight to Git.
 - [ ] **Stateless Remote MCP / Write Bridge:** Optional edge worker / remote MCP connector (GitHub Contents API + Bearer token) enabling cloud & mobile agents (Gemini App, Grok, ChatGPT, iPhone Shortcuts) to read and update `plan.txt` with zero database.
 - [ ] **Official GitHub Action (`dotplan-action`):** Auto-regenerate `plan.xml` (RSS) and optional static HTML archive on every `plan.txt` push.
