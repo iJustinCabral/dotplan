@@ -54,13 +54,16 @@ Run bare **`dotplan`** in any terminal to open your live interactive `.plan` stu
 dotplan
 ```
 
-- `j` / `k` (or `↑` / `↓`): move between entries
+- `j` / `k` (or `↑` / `↓`): move between entries · `J` / `K`: reorder within `*` / `+` / `-` group
 - `d` / `t` / `f` / `n`: add `*` done, `-` todo, `+` fix (or resolve `-` with note), or prose note
 - `Space`: instantly resolve `-` → `+` (or reopen) and auto-sort in place
 - `*` / `+` / `-`: directly flip the selected entry's symbol & auto-sort
-- `e` / `Enter`: edit the selected line in place · `x`: drop · `u`: undo/redo
-- `c`: carry older open `-` items into today · `p` / `Tab`: switch/create project
-- `P` (`Shift+P`): `git commit` + `push` right from the TUI · `?`: help · `q`: quit
+- `e` / `Enter`: edit the selected line in place · `x`: drop · `u`: undo/redo · `c`: carry older `-` to today
+- `1` / `o` / `T`: filter `[ALL]` / `[OPEN]` / `[TODAY]` · `/` search (`]` / `[` next/prev)
+- `F` / `Z` (`Shift+Tab`): Org-mode fold current date or fold all older dates · `z`: Zen / Stream mode
+- `p` / `Tab`: switch/create project · `P` (`Shift+P`): `git commit` + `push` · `?`: help · `q`: quit
+- **Live auto-reload:** External updates (such as an AI agent logging via `dotplan mcp`) appear on screen automatically every ~500ms.
+- **First-run ready:** Running bare `dotplan` on a fresh machine walks through a quick 10-second setup and opens straight into the TUI.
 
 ### Daily Authoring (Fast CLI One-Liners)
 

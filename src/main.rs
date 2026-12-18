@@ -118,7 +118,7 @@ enum Commands {
     Serve(server::ServeArgs),
 }
 
-#[derive(Debug, Args)]
+#[derive(Debug, Default, Args)]
 struct InitArgs {
     /// Optional path to a 1-line status file updated by `dotplan project`
     #[arg(long)]
@@ -324,6 +324,12 @@ fn run() -> Result<()> {
                 ));
             }
             let config_path = resolve_config_path(cli.config.as_deref())?;
+            if plan_override.is_none() && !config_path.exists() {
+                println!(">. dotplan — first-time setup");
+                println!("Press Enter to accept defaults (this creates your config & starter plan.txt):\n");
+                cmd_init(&config_path, None, InitArgs::default())?;
+                println!();
+            }
             let cfg = load_effective_config(&config_path, plan_override)?;
             tui_editor::run_daily_tui(&config_path, cfg)
         }

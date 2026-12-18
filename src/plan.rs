@@ -426,6 +426,84 @@ pub fn set_entry_kind_at_line(
     join_lines_lossless(&lines, eol, had_trailing_newline)
 }
 
+/// Move an entry up (`delta < 0`) or down (`delta > 0`) by one position within the same
+/// `EntryKind` group (`*`, `+`, `-`, or note) inside its enclosing date/project block.
+///
+/// Returns `Some((updated_content, new_line_index))` if moved, or `None` if already at the
+/// boundary of its priority group or block.
+pub fn move_entry_at_line(
+    content: &str,
+    line_index: usize,
+    delta: isize,
+    date: &str,
+) -> Option<(String, usize)> {
+    if delta == 0 {
+        return None;
+    }
+    let eol = detect_eol(content);
+    let had_trailing_newline = content.ends_with('\n') || content.is_empty();
+    let mut lines = split_lines_lossless(content);
+    if line_index >= lines.len() {
+        return None;
+    }
+
+    let (block_start, block_end) = enclosing_entry_block(&lines, line_index);
+    let cur_trimmed = lines[line_index].trim();
+    if cur_trimmed.is_empty()
+        || parse_date_header(cur_trimmed).is_some()
+        || parse_project_header(cur_trimmed).is_some()
+    {
+        return None;
+    }
+    let cur_kind = parse_entry_line(cur_trimmed, None).kind;
+
+    let target_index = if delta < 0 {
+        let mut scan = line_index;
+        let mut found = None;
+        while scan > block_start {
+            scan -= 1;
+            let t = lines[scan].trim();
+            if t.is_empty() {
+                continue;
+            }
+            if lines[scan].starts_with(' ') || lines[scan].starts_with('\t') {
+                continue;
+            }
+            if parse_entry_line(t, None).kind == cur_kind {
+                found = Some(scan);
+            }
+            break;
+        }
+        found?
+    } else {
+        let mut scan = line_index + 1;
+        let mut found = None;
+        while scan < block_end {
+            let t = lines[scan].trim();
+            if t.is_empty() {
+                scan += 1;
+                continue;
+            }
+            if lines[scan].starts_with(' ') || lines[scan].starts_with('\t') {
+                scan += 1;
+                continue;
+            }
+            if parse_entry_line(t, None).kind == cur_kind {
+                found = Some(scan);
+            }
+            break;
+        }
+        found?
+    };
+
+    lines.swap(line_index, target_index);
+    update_updated_header(&mut lines, date);
+    Some((
+        join_lines_lossless(&lines, eol, had_trailing_newline),
+        target_index,
+    ))
+}
+
 /// Scan `plan.txt` under `Plan:` and return every entry line with its exact 0-based `line_index`.
 pub fn parse_indexed_entries(content: &str) -> Vec<IndexedEntry> {
     let lines = split_lines_lossless(content);
@@ -1810,5 +1888,36 @@ Plan:
         let toggled =
             set_entry_kind_at_line(&edited, entries[1].line_index, EntryKind::Done, "2026-12-18");
         assert!(toggled.contains("* Built shader cache\n* Profile 120fps frame pacing\n"));
+    }
+
+    #[test]
+    fn moves_entries_within_same_kind_group_without_crossing_priority_bounds() {
+        let sample = "\
+Login: alice
+Project: Engine
+Updated: 2026-12-16
+
+Plan:
+[2026-12-16]
+* First win
+* Second win
+- First todo
+- Second todo
+";
+        let entries = parse_indexed_entries(sample);
+        // Move `- Second todo` up above `- First todo`
+        let (moved_up, new_idx) =
+            move_entry_at_line(sample, entries[3].line_index, -1, "2026-12-18").unwrap();
+        assert_eq!(new_idx, entries[2].line_index);
+        assert!(moved_up.contains("* Second win\n- Second todo\n- First todo\n"));
+
+        // Attempting to move `- Second todo` further up across `* Second win` returns None
+        assert!(move_entry_at_line(&moved_up, new_idx, -1, "2026-12-18").is_none());
+
+        // Move it back down
+        let (moved_down, back_idx) =
+            move_entry_at_line(&moved_up, new_idx, 1, "2026-12-18").unwrap();
+        assert_eq!(back_idx, entries[3].line_index);
+        assert!(moved_down.contains("- First todo\n- Second todo\n"));
     }
 }

@@ -95,7 +95,7 @@ ssh -T -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p 2222 127.0
 ## 5. Architecture Map
 
 - `src/main.rs` — `clap` CLI definition and command dispatch (bare `dotplan` opens the interactive daily TUI in a TTY).
-- `src/tui_editor.rs` — Local `ratatui` interactive daily `.plan` studio (`d`/`t`/`f`/`n`, `Space`, `*`/`+`/`-`, `e`, `x`, `u`, `c`, `p`, `P` push).
+- `src/tui_editor.rs` — Local `ratatui` interactive daily `.plan` studio (`d`/`t`/`f`/`n`, `Space`, `*`/`+`/`-`, `J`/`K` reorder, `F`/`Z` fold, `1`/`o`/`T` filter, `/` search, `z` zen/stream mode, live auto-reload, `e`, `x`, `u`, `c`, `p`, `P` push).
 - `src/config.rs` — `~/.config/dotplan/config.toml` & upward `.dotplan.toml` resolution, loading, saving, and undo snapshots.
 - `src/plan.rs` — Plain-text `plan.txt` parser, lossless editor, filter helpers, JSON/RSS model, and unit tests.
 - `src/git.rs` — Thin wrapper around system `git` (`add`, `commit`, `push`, and `doctor` health inspection).

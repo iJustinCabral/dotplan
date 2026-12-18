@@ -63,23 +63,38 @@ Living roadmap for upcoming releases, ideas, and open-source milestones.
 
 ---
 
-## Planned (`v0.6.0`) — Shareable Cards, Git-Native & Remote Agent Loop
+## Shipped (`v0.6.0`) — Streamer & Org-Mode TUI + Zero-Friction First Run
 
-- [ ] **Shareable `.plan` Cards (`dotplan card` + `dotplan.sh/card`):** Export today's build log as a crisp 16:9 1980s CRT terminal image (`P1·GREEN` / `P3·AMBER` / `P4·ICE`) stamped with `ssh <handle>@plan.dotplan.sh · dotplan.sh` for 1-click sharing on X, iMessage, and Discord.
-- [ ] **`dotplan read <url | @handle | gh:user>`:** Open any remote `plan.txt` URL, Finger Ring `@handle`, or GitHub profile `plan.txt` directly in the local `ratatui` TUI with zero SSH server required.
-- [ ] **`dotplan from-git [--since ...]`:** Inspect recent Git commits and promote selected milestones into `* ` / `+ ` entries in `plan.txt` without writing updates twice.
-- [ ] **Opt-In Git Hook (`[plan]`):** Lightweight `post-commit` hook that logs commits tagged with `[plan]` automatically.
-- [ ] **`dotplan deploy` Config Generator & `fly.toml`:** Generate tailored `systemd`, `docker-compose.yml`, Fly.io (`fly.toml`), and safe Ubuntu `ssh.socket` snippets from CLI flags.
-- [ ] **Multi-Arch Container Images on GHCR:** Automated `ghcr.io/<owner>/dotplan` Linux `amd64`/`arm64` images on every tag for 60-second Fly.io / Railway / Docker deploys.
-- [ ] **Key-Authenticated SSH Writes (`dotplan serve --authorized-writers`):** Keep anonymous SSH 100% read-only while allowing authorized Ed25519 keys to run `ssh host done "..."` and commit straight to Git.
-- [ ] **Stateless Remote MCP / Write Bridge:** Optional edge worker / remote MCP connector (GitHub Contents API + Bearer token) enabling cloud & mobile agents (Gemini App, Grok, ChatGPT, iPhone Shortcuts) to read and update `plan.txt` with zero database.
-- [ ] **Official GitHub Action (`dotplan-action`):** Auto-regenerate `plan.xml` (RSS) and optional static HTML archive on every `plan.txt` push.
+- [x] **Live Auto-Reload on Disk Change:** Poll `plan.txt` mtime (~500ms) inside bare `dotplan` so updates made by an AI agent via `dotplan mcp` (or another terminal) appear live on screen automatically without pressing `r`.
+- [x] **Org-Mode Date Folding (`F` / `Z` / `Shift+Tab`):** Collapse/expand older `[YYYY-MM-DD]` blocks so today stays front and center while full history remains one keystroke away.
+- [x] **Local TUI Filters & Search:** `/` incremental search (`]`/`[` jump) plus `1` (`[ALL]`), `2`/`o` (`[OPEN]` `- ` only), and `3`/`T` (`[TODAY]` only) filter modes inside bare `dotplan`.
+- [x] **Entry Reordering (`J` / `K`):** Nudge items up or down within their `*` / `+` / `-` priority group to prioritize what's next live on stream.
+- [x] **Zen / Stream Mode (`z`):** Hide the noisy keybinding footer and render a clean minimal stream badge (`>. dotplan.sh`) ideal for pinning `dotplan` in OBS / screen shares.
+- [x] **Zero-Friction First-Run Onboarding:** Running bare `dotplan` with no config in a TTY launches an interactive 10-second setup (`plan.txt` path, login/name, first project) and opens straight into the daily TUI (non-TTY still fast-fails cleanly for agents).
 
 ---
 
-## Planned (`v1.0.0`) — Frozen Spec & Longevity
+## Planned (`v0.7.0`) — Shareable Recap Cards, Windows & Git Import
 
-- [ ] **Frozen `plan.txt` v1.0 Grammar Specification:** Formal backward-compatibility guarantee across all future parsers and editors.
+- [ ] **Shareable `.plan` Recap Cards (`dotplan card` + TUI `C`):** Export today's build log as a crisp 16:9 PNG terminal card (`P1·GREEN` / `P3·AMBER` / `P4·ICE`) stamped with `dotplan.sh` and your SSH handle for 1-click sharing on X and Discord.
+- [ ] **Windows Release Targets:** Prebuilt `x86_64-pc-windows-msvc` `.zip` archives in GitHub Releases plus a PowerShell install one-liner.
+- [ ] **`dotplan from-git [--since ...]`:** Inspect recent Git commits in the current repo and promote selected milestones into `* ` / `+ ` entries in `plan.txt` without writing updates twice.
+
+---
+
+## Planned (`v1.0.0`) — Frozen Spec, Atomic Writes & Longevity
+
+- [ ] **Atomic File Writes:** Write `plan.txt` via temp-file + atomic rename so concurrent CLI, TUI, and MCP writes can never corrupt or truncate the file.
+- [ ] **Frozen `plan.txt` v1.0 Grammar Specification:** Formal backward-compatibility guarantee + golden parser test suite across all future versions.
 - [ ] **Submit to `homebrew-core`:** Plain `brew install dotplan` (eligible once repo crosses 75+ GitHub stars / ~30 days old).
 - [ ] **Multi-Arch Container Images on GHCR:** Automated `ghcr.io/<owner>/dotplan` Linux `amd64`/`arm64` images on every tag.
-- [ ] **Windows Release Targets:** Prebuilt `x86_64-pc-windows-msvc` `.zip` archives plus `scoop` / `winget` manifests.
+
+---
+
+## Backlog (Post-1.0 Ideas)
+
+- [ ] **`dotplan read <url | @handle | gh:user>`:** Open any remote `plan.txt` URL or Finger Ring `@handle` directly in the local TUI without SSH.
+- [ ] **Opt-In Git Hook (`[plan]`):** Lightweight `post-commit` hook that logs commits tagged with `[plan]` automatically.
+- [ ] **Key-Authenticated SSH Writes (`dotplan serve --authorized-writers`):** Keep anonymous SSH read-only while allowing authorized Ed25519 keys to run `ssh host done "..."`.
+- [ ] **Stateless Remote MCP / Write Bridge:** Optional edge worker (GitHub Contents API) enabling mobile/cloud agents to read and update `plan.txt` with zero database.
+- [ ] **Official GitHub Action (`dotplan-action`):** Auto-regenerate `plan.xml` (RSS) on every `plan.txt` push.
