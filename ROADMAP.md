@@ -42,7 +42,7 @@ Living roadmap for upcoming releases, ideas, and open-source milestones.
 
 ---
 
-## Ready (`v0.4.0`) — Daily Mastery + Local AI
+## Shipped (`v0.4.0` – `v0.4.1`) — Daily Mastery + Local AI + Zero-VPS Hub
 
 - [x] **Short Verb Aliases:** `d` (`done`), `t` (`todo`), `f` (`fix`), `n` (`note`), `p` (`project`), `s` (`status`), `l` (`log`) for sub-second daily logging.
 - [x] **Prose Notes & Stdin Piping:** `dotplan note "<text>"` for Carmack-style reflections, plus `-` message input from stdin on `done`, `todo`, and `note`.
@@ -57,7 +57,13 @@ Living roadmap for upcoming releases, ideas, and open-source milestones.
 
 ---
 
-## Planned (`v0.5.0`) — Git-Native, Shareable Cards, Zero-Friction Hosting & Remote Agent Loop
+## Shipped (`v0.5.0`) — Interactive Daily `.plan` Studio
+
+- [x] **Bare `dotplan` Interactive Daily TUI (`src/tui_editor.rs`):** Typing `dotplan` in a TTY opens your live `plan.txt` studio with zero quotes or flags (`d`/`t`/`f`/`n` add, `Space` instant resolve, `*`/`+`/`-` direct symbol flip & auto-sort, `e` inline edit, `x` drop, `u` undo/redo, `c` carry, `p`/`Tab` project switch, `P` git push, `?` help; non-TTY fast-fails cleanly for agents).
+
+---
+
+## Planned (`v0.6.0`) — Shareable Cards, Git-Native & Remote Agent Loop
 
 - [ ] **Shareable `.plan` Cards (`dotplan card` + `dotplan.sh/card`):** Export today's build log as a crisp 16:9 1980s CRT terminal image (`P1·GREEN` / `P3·AMBER` / `P4·ICE`) stamped with `ssh <handle>@plan.dotplan.sh · dotplan.sh` for 1-click sharing on X, iMessage, and Discord.
 - [ ] **`dotplan read <url | @handle | gh:user>`:** Open any remote `plan.txt` URL, Finger Ring `@handle`, or GitHub profile `plan.txt` directly in the local `ratatui` TUI with zero SSH server required.

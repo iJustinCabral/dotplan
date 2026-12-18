@@ -4,6 +4,7 @@ mod git;
 mod mcp;
 mod plan;
 mod server;
+mod tui_editor;
 
 use anyhow::{anyhow, Context, Result};
 use chrono::{Duration as ChronoDuration, Local};
@@ -42,8 +43,9 @@ struct Cli {
     #[arg(long, global = true, env = "DOTPLAN_PLAN_PATH")]
     plan_path: Option<PathBuf>,
 
+    /// Subcommand to run (omit in an interactive terminal to open the daily .plan TUI studio)
     #[command(subcommand)]
-    command: Commands,
+    command: Option<Commands>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -315,12 +317,22 @@ fn run() -> Result<()> {
     let plan_override = cli.plan_path.as_deref().map(expand_tilde);
 
     match cli.command {
-        Commands::Serve(args) => cmd_serve(cli.config.as_deref(), plan_override, args),
-        Commands::Completions(args) => {
+        None => {
+            if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+                return Err(anyhow!(
+                    "stdin/stdout is not a TTY; pass an explicit subcommand (e.g. `dotplan status`, `dotplan done \"<msg>\"`, or `dotplan --help`)"
+                ));
+            }
+            let config_path = resolve_config_path(cli.config.as_deref())?;
+            let cfg = load_effective_config(&config_path, plan_override)?;
+            tui_editor::run_daily_tui(&config_path, cfg)
+        }
+        Some(Commands::Serve(args)) => cmd_serve(cli.config.as_deref(), plan_override, args),
+        Some(Commands::Completions(args)) => {
             print!("{}", render_completion_script(args.shell));
             Ok(())
         }
-        cmd => {
+        Some(cmd) => {
             let config_path = resolve_config_path(cli.config.as_deref())?;
             match cmd {
                 Commands::Init(args) => cmd_init(&config_path, plan_override, args),

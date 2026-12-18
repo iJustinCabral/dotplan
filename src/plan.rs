@@ -64,6 +64,15 @@ pub struct OpenTodo {
     pub text: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexedEntry {
+    pub line_index: usize,
+    pub date: Option<String>,
+    pub project: Option<String>,
+    pub kind: EntryKind,
+    pub text: String,
+}
+
 /// Generate a fresh Carmack-style `plan.txt` header and empty `Plan:` section.
 pub fn scaffold_plan(login: &str, name: &str, project: Option<&str>, date: &str) -> String {
     let mut lines = Vec::new();
@@ -360,6 +369,103 @@ pub fn amend_entry(
         join_lines_lossless(&lines, eol, had_trailing_newline),
         replacement,
     ))
+}
+
+/// Replace the text of the entry at `line_index` in place while preserving its prefix (`* `, `+ `,
+/// `- `, or note), bumping `Updated:` to `date`. Returns `(updated_content, new_exact_line)`.
+pub fn edit_entry_at_line(
+    content: &str,
+    line_index: usize,
+    new_text: &str,
+    date: &str,
+) -> Result<(String, String), String> {
+    let trimmed_new = new_text.trim();
+    if trimmed_new.is_empty() {
+        return Err("replacement entry text cannot be empty".to_string());
+    }
+
+    let eol = detect_eol(content);
+    let had_trailing_newline = content.ends_with('\n') || content.is_empty();
+    let mut lines = split_lines_lossless(content);
+
+    if line_index >= lines.len() {
+        return Err("selected line is out of bounds".to_string());
+    }
+
+    let kind = line_entry_kind(&lines[line_index]);
+    let replacement = format!("{}{}", kind.prefix(), trimmed_new);
+    lines[line_index] = replacement.clone();
+    update_updated_header(&mut lines, date);
+
+    Ok((
+        join_lines_lossless(&lines, eol, had_trailing_newline),
+        replacement,
+    ))
+}
+
+/// Change an entry's kind (`* `, `+ `, `- `, or note) at `line_index`, stably re-sort its
+/// surrounding block (`* ` -> `+ ` -> `- `), and bump `Updated:` to `date`.
+pub fn set_entry_kind_at_line(
+    content: &str,
+    line_index: usize,
+    next_kind: EntryKind,
+    date: &str,
+) -> String {
+    let eol = detect_eol(content);
+    let had_trailing_newline = content.ends_with('\n') || content.is_empty();
+    let mut lines = split_lines_lossless(content);
+
+    if line_index < lines.len() {
+        let parsed = parse_entry_line(lines[line_index].trim(), None);
+        lines[line_index] = format!("{}{}", next_kind.prefix(), parsed.text);
+        let (start, end) = enclosing_entry_block(&lines, line_index);
+        sort_entry_range(&mut lines, start, end);
+    }
+
+    update_updated_header(&mut lines, date);
+    join_lines_lossless(&lines, eol, had_trailing_newline)
+}
+
+/// Scan `plan.txt` under `Plan:` and return every entry line with its exact 0-based `line_index`.
+pub fn parse_indexed_entries(content: &str) -> Vec<IndexedEntry> {
+    let lines = split_lines_lossless(content);
+    let Some(plan_idx) = find_plan_header(&lines) else {
+        return Vec::new();
+    };
+
+    let mut current_date: Option<String> = None;
+    let mut current_project: Option<String> = None;
+    let mut out = Vec::new();
+
+    for (idx, line) in lines.iter().enumerate().skip(plan_idx + 1) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        // Skip indented continuation lines so each logical entry is selectable once.
+        if (line.starts_with(' ') || line.starts_with('\t')) && !out.is_empty() {
+            continue;
+        }
+        if let Some(date) = parse_date_header(trimmed) {
+            current_date = Some(date.to_string());
+            current_project = None;
+            continue;
+        }
+        if let Some(proj) = parse_project_header(trimmed) {
+            current_project = Some(proj.to_string());
+            continue;
+        }
+        let parsed = parse_entry_line(trimmed, current_project.clone());
+        out.push(IndexedEntry {
+            line_index: idx,
+            date: current_date.clone(),
+            project: current_project.clone(),
+            kind: parsed.kind,
+            text: parsed.text,
+        });
+    }
+
+    out
 }
 
 /// Render a filtered plain-text view of `plan.txt` for interactive TUI filter modes
@@ -1676,5 +1782,33 @@ Plan:
         assert!(beta_only.contains("# Beta"));
         assert!(beta_only.contains("* Done beta"));
         assert!(!beta_only.contains("Open alpha task"));
+    }
+
+    #[test]
+    fn indexes_edits_and_toggles_entries_at_exact_line() {
+        let sample = "\
+Login: alice
+Project: Engine
+Updated: 2026-12-16
+
+Plan:
+[2026-12-16]
+* Built shader cache
+- Profile frame pacing
+";
+        let entries = parse_indexed_entries(sample);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].kind, EntryKind::Done);
+        assert_eq!(entries[1].kind, EntryKind::Todo);
+
+        let (edited, new_line) =
+            edit_entry_at_line(sample, entries[1].line_index, "Profile 120fps frame pacing", "2026-12-18")
+                .unwrap();
+        assert_eq!(new_line, "- Profile 120fps frame pacing");
+        assert!(edited.contains("- Profile 120fps frame pacing"));
+
+        let toggled =
+            set_entry_kind_at_line(&edited, entries[1].line_index, EntryKind::Done, "2026-12-18");
+        assert!(toggled.contains("* Built shader cache\n* Profile 120fps frame pacing\n"));
     }
 }

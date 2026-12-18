@@ -46,7 +46,23 @@ dotplan init \
 
 Or run `dotplan init` interactively without flags.
 
-### Daily Authoring
+### Interactive Daily TUI Studio (Just Type `dotplan`)
+
+Run bare **`dotplan`** in any terminal to open your live interactive `.plan` studio — no quotes or flags to memorize:
+
+```bash
+dotplan
+```
+
+- `j` / `k` (or `↑` / `↓`): move between entries
+- `d` / `t` / `f` / `n`: add `*` done, `-` todo, `+` fix (or resolve `-` with note), or prose note
+- `Space`: instantly resolve `-` → `+` (or reopen) and auto-sort in place
+- `*` / `+` / `-`: directly flip the selected entry's symbol & auto-sort
+- `e` / `Enter`: edit the selected line in place · `x`: drop · `u`: undo/redo
+- `c`: carry older open `-` items into today · `p` / `Tab`: switch/create project
+- `P` (`Shift+P`): `git commit` + `push` right from the TUI · `?`: help · `q`: quit
+
+### Daily Authoring (Fast CLI One-Liners)
 
 Short single-letter aliases are built in for fast muscle memory: `d` (`done`), `t` (`todo`), `f` (`fix`), `n` (`note`), `p` (`project`), `s` (`status`), and `l` (`log`). Pass `-` as the message to pipe from stdin.
 

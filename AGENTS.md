@@ -4,7 +4,7 @@ This file gives coding agents exact, non-interactive commands to build, configur
 
 ## Guarantees
 
-- **No TTY hangs:** Interactive subcommands (`init` without flags, `fix` without a message, `edit`) detect non-TTY stdin and exit non-zero immediately with the exact non-interactive flags required.
+- **No TTY hangs:** Interactive subcommands (bare `dotplan`, `init` without flags, `fix` without a message, `edit`) detect non-TTY stdin/stdout and exit non-zero immediately with the exact non-interactive flags required.
 - **Clean streams:** Structured data and `plan.txt` content go to `stdout`; diagnostics and errors go to `stderr`.
 - **Zero hardcoded defaults:** All paths, usernames, and URLs come from `~/.config/dotplan/config.toml`, CLI flags, or environment variables (`DOTPLAN_CONFIG`, `DOTPLAN_PLAN_PATH`).
 
@@ -94,7 +94,8 @@ ssh -T -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p 2222 127.0
 
 ## 5. Architecture Map
 
-- `src/main.rs` — `clap` CLI definition and command dispatch.
+- `src/main.rs` — `clap` CLI definition and command dispatch (bare `dotplan` opens the interactive daily TUI in a TTY).
+- `src/tui_editor.rs` — Local `ratatui` interactive daily `.plan` studio (`d`/`t`/`f`/`n`, `Space`, `*`/`+`/`-`, `e`, `x`, `u`, `c`, `p`, `P` push).
 - `src/config.rs` — `~/.config/dotplan/config.toml` & upward `.dotplan.toml` resolution, loading, saving, and undo snapshots.
 - `src/plan.rs` — Plain-text `plan.txt` parser, lossless editor, filter helpers, JSON/RSS model, and unit tests.
 - `src/git.rs` — Thin wrapper around system `git` (`add`, `commit`, `push`, and `doctor` health inspection).
