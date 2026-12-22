@@ -1,3 +1,4 @@
+use crate::card::{render_plan_card_png, resolve_card_date, CardOptions, CardTheme};
 use crate::config::{Config, UndoSnapshot};
 use crate::git;
 use crate::plan::{
@@ -615,6 +616,9 @@ impl DailyTuiApp {
             KeyCode::Char('c') => {
                 self.action_carry_older();
             }
+            KeyCode::Char('C') => {
+                self.action_export_card();
+            }
             KeyCode::Tab => {
                 self.action_cycle_project();
             }
@@ -1049,6 +1053,31 @@ impl DailyTuiApp {
         }
     }
 
+    fn action_export_card(&mut self) {
+        let selected_date = self.selected_entry().and_then(|e| e.date.clone());
+        let date = resolve_card_date(&self.content, selected_date.as_deref())
+            .unwrap_or_else(|| self.today());
+        let filename = format!("dotplan-{date}.png");
+        let out_path = PathBuf::from(&filename);
+        let opts = CardOptions {
+            date: Some(date.clone()),
+            project: None,
+            theme: CardTheme::Green,
+            handle: None,
+            crt: true,
+        };
+        match render_plan_card_png(&self.content, &opts, &out_path) {
+            Ok((rendered_date, count)) => self.set_status(
+                StatusTone::Ok,
+                format!(
+                    "✓ Saved card: {filename} ([{rendered_date}], {count} {})",
+                    if count == 1 { "entry" } else { "entries" }
+                ),
+            ),
+            Err(err) => self.set_status(StatusTone::Err, format!("Card export failed: {err:#}")),
+        }
+    }
+
     fn action_git_push(&mut self) {
         let today = self.today();
         match git::push_plan(&self.cfg.plan_path, &self.cfg.commit_prefix, &today, None) {
@@ -1288,7 +1317,7 @@ impl DailyTuiApp {
                 EditorMode::Input { .. } => {
                     " Enter save · Esc cancel · Ctrl+U clear · ←/→ move cursor"
                 }
-                _ => " j/k move · J/K reorder · d/t/f/n add · Space fix · o/T filter · / search · Z fold · z zen · P push · ? help · q quit",
+                _ => " j/k move · J/K reorder · d/t/f/n add · Space fix · o/T filter · / search · Z fold · z zen · C card · P push · ? help · q quit",
             };
             frame.render_widget(
                 Paragraph::new(Line::from(Span::styled(
@@ -1607,7 +1636,7 @@ fn render_help_modal(frame: &mut ratatui::Frame<'_>, area: Rect) {
         Line::from(vec![Span::styled("  F / Z / Shift+Tab", k), Span::raw("Fold current date / fold all older dates")]),
         Line::from(vec![Span::styled("  z                ", k), Span::raw("Toggle Zen / Stream mode (minimal UI)")]),
         Line::from(vec![Span::styled("  p / Tab          ", k), Span::raw("Switch/create or cycle # Project")]),
-        Line::from(vec![Span::styled("  P (Shift+P)      ", k), Span::raw("Git commit & push plan.txt")]),
+        Line::from(vec![Span::styled("  P / C            ", k), Span::raw("Git commit & push / export 16:9 PNG card")]),
         Line::from(vec![Span::styled("  r                ", k), Span::raw("Reload plan.txt (auto-reloads live)")]),
         Line::from(vec![Span::styled("  ? / q / Esc      ", k), Span::raw("Toggle help / quit / clear filter")]),
     ];

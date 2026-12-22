@@ -8,6 +8,71 @@ pub struct PushResult {
     pub commit_message: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct GitCommit {
+    pub hash: String,
+    pub date: String,
+    pub subject: String,
+}
+
+/// Inspect recent non-merge commits in `repo_dir` for `dotplan from-git`.
+/// Skips auto-generated dotplan commits matching `exclude_prefix` (e.g. `"plan:"`).
+pub fn recent_commits(
+    repo_dir: &Path,
+    since: Option<&str>,
+    limit: usize,
+    exclude_prefix: Option<&str>,
+) -> Result<Vec<GitCommit>> {
+    run_git(repo_dir, &["rev-parse", "--is-inside-work-tree"]).with_context(|| {
+        format!(
+            "{} is not inside a git repository",
+            repo_dir.display()
+        )
+    })?;
+
+    let limit_arg = limit.clamp(1, 200).to_string();
+    let mut args: Vec<String> = vec![
+        "log".to_string(),
+        "--no-merges".to_string(),
+        "--pretty=format:%h%x1f%cs%x1f%s".to_string(),
+        "-n".to_string(),
+        limit_arg,
+    ];
+    if let Some(s) = since.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push(format!("--since={s}"));
+    }
+
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let stdout = run_git(repo_dir, &arg_refs)?;
+    let skip_pref = exclude_prefix
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase);
+
+    let mut out = Vec::new();
+    for line in stdout.lines() {
+        let mut parts = line.split('\x1f');
+        let Some(hash) = parts.next() else { continue };
+        let Some(date) = parts.next() else { continue };
+        let Some(subject) = parts.next() else { continue };
+        let subject = subject.trim();
+        if subject.is_empty() {
+            continue;
+        }
+        if let Some(pref) = &skip_pref {
+            if subject.to_lowercase().starts_with(pref) {
+                continue;
+            }
+        }
+        out.push(GitCommit {
+            hash: hash.trim().to_string(),
+            date: date.trim().to_string(),
+            subject: subject.to_string(),
+        });
+    }
+    Ok(out)
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct GitHealth {
     pub in_repo: bool,
@@ -236,5 +301,10 @@ mod tests {
             String::from_utf8_lossy(&log.stdout).trim(),
             "plan: update 2026-12-15"
         );
+
+        // Verify recent_commits returns non-plan commits and skips `plan:` auto-commits.
+        let commits = recent_commits(&work, None, 10, Some("plan:")).unwrap();
+        assert_eq!(commits.len(), 1);
+        assert_eq!(commits[0].subject, "initial");
     }
 }

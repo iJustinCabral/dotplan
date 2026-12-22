@@ -104,10 +104,12 @@ dotplan done "Shipped v0.4 ergonomics" --project dotplan -p
 # Open plan.txt in $EDITOR (fallback: vi)
 dotplan edit
 
-# Quick summary, recent standup log, RSS 2.0 feed, and health diagnostics
+# Quick summary, recent standup log, RSS 2.0 feed, 16:9 PNG recap card, Git import, and diagnostics
 dotplan status [--json]
 dotplan log --days 7 [--project dotplan] [--json]
 dotplan rss --link https://example.com/plan.txt --output ./public/plan.xml
+dotplan card [--theme green|amber|ice] [--handle "ssh you@plan.dotplan.sh"] [-o recap.png]
+dotplan from-git [--since "24 hours ago"] [--all | --json] [-p]
 dotplan doctor [--json]
 
 # Print plan.txt (or structured JSON for scripts/agents)

@@ -1,3 +1,4 @@
+mod card;
 mod completions;
 mod config;
 mod git;
@@ -7,6 +8,7 @@ mod server;
 mod tui_editor;
 
 use anyhow::{anyhow, Context, Result};
+use card::{render_plan_card_png, resolve_card_date, CardOptions, CardTheme};
 use chrono::{Duration as ChronoDuration, Local};
 use clap::{Args, Parser, Subcommand};
 use completions::{render_completion_script, ShellKind};
@@ -98,6 +100,13 @@ enum Commands {
 
     /// Export plan.txt date sections as an RSS 2.0 XML feed
     Rss(RssArgs),
+
+    /// Export a 16:9 CRT recap card PNG from plan.txt (great for X & Discord)
+    Card(CardArgs),
+
+    /// Inspect recent Git commits and promote selected milestones into plan.txt
+    #[command(name = "from-git")]
+    FromGit(FromGitArgs),
 
     /// Print plan.txt verbatim (or structured JSON with --json)
     Show(ShowArgs),
@@ -289,6 +298,68 @@ struct RssArgs {
 }
 
 #[derive(Debug, Args)]
+struct CardArgs {
+    /// Target date section YYYY-MM-DD (defaults to latest date block in plan.txt)
+    #[arg(long)]
+    date: Option<String>,
+
+    /// Optional project filter
+    #[arg(short = 'P', long)]
+    project: Option<String>,
+
+    /// CRT phosphor color theme (green, amber, or ice)
+    #[arg(long, value_enum, default_value_t = CardTheme::Green)]
+    theme: CardTheme,
+
+    /// Footer SSH handle / URL stamp (e.g. "ssh justin@plan.bytescience.org")
+    #[arg(long)]
+    handle: Option<String>,
+
+    /// Disable subtle CRT scanlines inside the terminal glass
+    #[arg(long)]
+    no_crt: bool,
+
+    /// Output PNG file path (defaults to ./dotplan-<date>.png)
+    #[arg(short = 'o', long)]
+    output: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+struct FromGitArgs {
+    /// Filter commits since a git date spec (e.g. "today", "24 hours ago", "2026-12-20")
+    #[arg(long)]
+    since: Option<String>,
+
+    /// Maximum number of recent commits to inspect
+    #[arg(long, default_value_t = 12)]
+    limit: usize,
+
+    /// Git repository directory to inspect (defaults to current working directory)
+    #[arg(long)]
+    repo: Option<PathBuf>,
+
+    /// Target a specific project subsection in plan.txt
+    #[arg(short = 'P', long)]
+    project: Option<String>,
+
+    /// Log imported commits as `+ ` fixes instead of `* ` completed items
+    #[arg(long)]
+    fix: bool,
+
+    /// Non-interactively import all listed commits
+    #[arg(long)]
+    all: bool,
+
+    /// Print candidate commits as JSON without modifying plan.txt
+    #[arg(long)]
+    json: bool,
+
+    /// Immediately commit and push plan.txt via git
+    #[arg(short = 'p', long)]
+    push: bool,
+}
+
+#[derive(Debug, Args)]
 struct ShowArgs {
     /// Output structured JSON instead of raw plan.txt
     #[arg(long)]
@@ -376,6 +447,8 @@ fn run() -> Result<()> {
                 Commands::Status(args) => cmd_status(&config_path, plan_override, args),
                 Commands::Log(args) => cmd_log(&config_path, plan_override, args),
                 Commands::Rss(args) => cmd_rss(&config_path, plan_override, args),
+                Commands::Card(args) => cmd_card(&config_path, plan_override, args),
+                Commands::FromGit(args) => cmd_from_git(&config_path, plan_override, args),
                 Commands::Show(args) => cmd_show(&config_path, plan_override, args),
                 Commands::Push(args) => {
                     cmd_push(&config_path, plan_override, args.message.as_deref())
@@ -1596,6 +1669,170 @@ fn cmd_doctor(
     if !report.ok {
         return Err(anyhow!("doctor detected {} error(s)", report.errors.len()));
     }
+    Ok(())
+}
+
+fn cmd_card(
+    config_path: &Path,
+    plan_override: Option<PathBuf>,
+    args: CardArgs,
+) -> Result<()> {
+    let cfg = load_effective_config(config_path, plan_override)?;
+    let content = fs::read_to_string(&cfg.plan_path).with_context(|| {
+        format!(
+            "failed to read plan file at {} (run `dotplan init` to create one)",
+            cfg.plan_path.display()
+        )
+    })?;
+
+    let resolved_date =
+        resolve_card_date(&content, args.date.as_deref()).unwrap_or_else(today_iso);
+    let output_path = args
+        .output
+        .map(|p| expand_tilde(&p))
+        .unwrap_or_else(|| PathBuf::from(format!("dotplan-{resolved_date}.png")));
+
+    let opts = CardOptions {
+        date: args.date.or(Some(resolved_date)),
+        project: args.project,
+        theme: args.theme,
+        handle: args.handle,
+        crt: !args.no_crt,
+    };
+
+    let (rendered_date, count) = render_plan_card_png(&content, &opts, &output_path)?;
+    println!(
+        "Saved card: {} ([{}], {} {})",
+        output_path.display(),
+        rendered_date,
+        count,
+        if count == 1 { "entry" } else { "entries" }
+    );
+    Ok(())
+}
+
+fn cmd_from_git(
+    config_path: &Path,
+    plan_override: Option<PathBuf>,
+    args: FromGitArgs,
+) -> Result<()> {
+    let cfg = load_effective_config(config_path, plan_override)?;
+    let repo_dir = args
+        .repo
+        .as_deref()
+        .map(expand_tilde)
+        .unwrap_or_else(|| PathBuf::from("."));
+
+    let commits = git::recent_commits(
+        &repo_dir,
+        args.since.as_deref(),
+        args.limit,
+        Some(&cfg.commit_prefix),
+    )?;
+
+    if args.json {
+        let json = serde_json::to_string_pretty(&commits)?;
+        println!("{json}");
+        return Ok(());
+    }
+
+    if commits.is_empty() {
+        println!("No matching commits found.");
+        return Ok(());
+    }
+
+    let selected_indices: Vec<usize> = if args.all {
+        (0..commits.len()).collect()
+    } else if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return Err(anyhow!(
+            "stdin/stdout is not a TTY; pass `--all` to import all matching commits or `--json` to inspect them"
+        ));
+    } else {
+        let labels: Vec<String> = commits
+            .iter()
+            .map(|c| format!("[{}] {}  {}", c.date, c.hash, c.subject))
+            .collect();
+        MultiSelect::new()
+            .with_prompt("Select commits to add to today's .plan (Space to toggle, Enter to confirm)")
+            .items(&labels)
+            .interact()
+            .context("commit selection cancelled")?
+    };
+
+    if selected_indices.is_empty() {
+        println!("No commits selected.");
+        return Ok(());
+    }
+
+    let content = fs::read_to_string(&cfg.plan_path).with_context(|| {
+        format!(
+            "failed to read plan file at {} (run `dotplan init` to create one)",
+            cfg.plan_path.display()
+        )
+    })?;
+
+    let today = today_iso();
+    let kind = if args.fix {
+        EntryKind::Fix
+    } else {
+        EntryKind::Done
+    };
+
+    let existing_today: std::collections::HashSet<String> = parse_document(&content)
+        .sections
+        .into_iter()
+        .filter(|s| s.date == today)
+        .flat_map(|s| s.entries)
+        .map(|e| e.text.to_lowercase())
+        .collect();
+
+    let mut updated = content.clone();
+    let mut added = Vec::new();
+    // Preserve chronological order (oldest -> newest) when importing multiple commits.
+    let mut picked: Vec<&git::GitCommit> = selected_indices
+        .iter()
+        .map(|&i| &commits[i])
+        .collect();
+    picked.reverse();
+
+    for c in picked {
+        if existing_today.contains(&c.subject.to_lowercase()) {
+            continue;
+        }
+        updated = add_entry_for_project(
+            &updated,
+            kind,
+            &c.subject,
+            &today,
+            args.project.as_deref(),
+        );
+        added.push(format!("{}{}", kind.prefix(), c.subject));
+    }
+
+    if added.is_empty() {
+        println!("All selected commits are already logged under [{today}].");
+        return Ok(());
+    }
+
+    let snapshot = UndoSnapshot {
+        plan_path: cfg.plan_path.clone(),
+        previous_content: content,
+        last_entry_line: added.last().cloned(),
+    };
+    let _ = snapshot.save(config_path);
+
+    fs::write(&cfg.plan_path, &updated)
+        .with_context(|| format!("failed to write plan file at {}", cfg.plan_path.display()))?;
+
+    for line in &added {
+        println!("{line}");
+    }
+
+    if args.push {
+        let res = git::push_plan(&cfg.plan_path, &cfg.commit_prefix, &today, None)?;
+        println!("Pushed ({})", res.commit_message);
+    }
+
     Ok(())
 }
 

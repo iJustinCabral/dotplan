@@ -54,6 +54,8 @@ _dotplan() {
     'log:Filter recent date blocks for standups or changelogs'
     'l:Alias for log'
     'rss:Export plan.txt as an RSS 2.0 XML feed'
+    'card:Export a 16:9 CRT recap card PNG from plan.txt'
+    'from-git:Inspect recent Git commits and promote milestones to plan.txt'
     'show:Print plan.txt verbatim or as --json'
     'push:Stage, commit, and push plan.txt via git'
     'doctor:Verify config, plan.txt health, and git remote readiness'
@@ -113,6 +115,26 @@ _dotplan() {
             '(-P --project)'{-P,--project}'[Filter by project]:project:_dotplan_projects' \
             '--json[Output JSON]'
           ;;
+        card)
+          _arguments \
+            '--date[Date block YYYY-MM-DD]:date:' \
+            '(-P --project)'{-P,--project}'[Filter by project]:project:_dotplan_projects' \
+            '--theme[CRT phosphor theme]:theme:(green amber ice)' \
+            '--handle[Footer SSH handle stamp]:handle:' \
+            '--no-crt[Disable CRT scanlines]' \
+            '(-o --output)'{-o,--output}'[Output PNG path]:file:_files'
+          ;;
+        from-git)
+          _arguments \
+            '--since[Git date spec]:since:' \
+            '--limit[Max commits to inspect]:limit:' \
+            '--repo[Git repository path]:dir:_files -/' \
+            '(-P --project)'{-P,--project}'[Target project]:project:_dotplan_projects' \
+            '--fix[Log commits as + fixes]' \
+            '--all[Import all matching commits]' \
+            '--json[Output commits as JSON]' \
+            '(-p --push)'{-p,--push}'[Commit and push plan.txt via git]'
+          ;;
         status|s|show|doctor)
           _arguments '--json[Output JSON]'
           ;;
@@ -138,7 +160,7 @@ _dotplan() {
   prev="${COMP_WORDS[COMP_CWORD-1]}"
   cmd="${COMP_WORDS[1]}"
 
-  local commands="init done d todo t fix f note n amend undo carry drop project p edit status s log l rss show push doctor completions mcp serve"
+  local commands="init done d todo t fix f note n amend undo carry drop project p edit status s log l rss card from-git show push doctor completions mcp serve"
 
   if [[ $COMP_CWORD -eq 1 ]]; then
     COMPREPLY=( $(compgen -W "$commands" -- "$cur") )
@@ -172,6 +194,12 @@ _dotplan() {
     log|l)
       COMPREPLY=( $(compgen -W "-d --days -P --project --json" -- "$cur") )
       ;;
+    card)
+      COMPREPLY=( $(compgen -W "--date -P --project --theme --handle --no-crt -o --output" -- "$cur") )
+      ;;
+    from-git)
+      COMPREPLY=( $(compgen -W "--since --limit --repo -P --project --fix --all --json -p --push" -- "$cur") )
+      ;;
     status|s|show|doctor)
       COMPREPLY=( $(compgen -W "--json" -- "$cur") )
       ;;
@@ -191,7 +219,7 @@ const FISH_COMPLETION: &str = r#"function __dotplan_projects
   dotplan project --list 2>/dev/null | string replace -r '^(\* |  )' '' | string match -v '(no projects defined)'
 end
 
-set -l cmds init done d todo t fix f note n amend undo carry drop project p edit status s log l rss show push doctor completions mcp serve
+set -l cmds init done d todo t fix f note n amend undo carry drop project p edit status s log l rss card from-git show push doctor completions mcp serve
 
 complete -c dotplan -f
 complete -c dotplan -n "not __fish_seen_subcommand_from $cmds" -a "init" -d "Initialize config.toml and plan.txt"
@@ -208,6 +236,8 @@ complete -c dotplan -n "not __fish_seen_subcommand_from $cmds" -a "edit" -d "Ope
 complete -c dotplan -n "not __fish_seen_subcommand_from $cmds" -a "status s" -d "Show active project & open items"
 complete -c dotplan -n "not __fish_seen_subcommand_from $cmds" -a "log l" -d "Filter recent date blocks"
 complete -c dotplan -n "not __fish_seen_subcommand_from $cmds" -a "rss" -d "Export RSS 2.0 XML feed"
+complete -c dotplan -n "not __fish_seen_subcommand_from $cmds" -a "card" -d "Export 16:9 CRT recap card PNG"
+complete -c dotplan -n "not __fish_seen_subcommand_from $cmds" -a "from-git" -d "Import recent Git commits into plan.txt"
 complete -c dotplan -n "not __fish_seen_subcommand_from $cmds" -a "show" -d "Print plan.txt or --json"
 complete -c dotplan -n "not __fish_seen_subcommand_from $cmds" -a "push" -d "Git add, commit, and push"
 complete -c dotplan -n "not __fish_seen_subcommand_from $cmds" -a "doctor" -d "Check config, plan.txt, and git"

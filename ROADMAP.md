@@ -74,11 +74,11 @@ Living roadmap for upcoming releases, ideas, and open-source milestones.
 
 ---
 
-## Planned (`v0.7.0`) — Shareable Recap Cards, Windows & Git Import
+## Shipped (`v0.7.0`) — Shareable Recap Cards, Windows & Git Import
 
-- [ ] **Shareable `.plan` Recap Cards (`dotplan card` + TUI `C`):** Export today's build log as a crisp 16:9 PNG terminal card (`P1·GREEN` / `P3·AMBER` / `P4·ICE`) stamped with `dotplan.sh` and your SSH handle for 1-click sharing on X and Discord.
-- [ ] **Windows Release Targets:** Prebuilt `x86_64-pc-windows-msvc` `.zip` archives in GitHub Releases plus a PowerShell install one-liner.
-- [ ] **`dotplan from-git [--since ...]`:** Inspect recent Git commits in the current repo and promote selected milestones into `* ` / `+ ` entries in `plan.txt` without writing updates twice.
+- [x] **Shareable `.plan` Recap Cards (`dotplan card` + TUI `C`):** Pure-Rust, zero-browser 16:9 (`1200×675`) PNG terminal card generator (`--theme green|amber|ice`, `--date`, `--project`, `--handle`, `--no-crt`, `-o`) stamped with `>. dotplan.sh` and your SSH handle for 1-click sharing on X and Discord.
+- [x] **Windows Release Targets:** Prebuilt `x86_64-pc-windows-msvc` `.zip` archives + SHA256s in GitHub Releases and `cargo-binstall` metadata.
+- [x] **`dotplan from-git [--since ...]`:** Inspect recent Git commits (skipping merge & `plan:` auto-commits) and promote selected milestones into `* ` / `+ ` entries in `plan.txt` interactively or via `--all` / `--json`.
 
 ---
 

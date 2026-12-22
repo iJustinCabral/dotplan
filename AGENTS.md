@@ -55,6 +55,8 @@ dotplan project --list
 dotplan status [--json]                  # alias: s
 dotplan log --days 7 [--project "<name>"] [--json]  # alias: l
 dotplan rss --link "https://example.com/plan.txt" [--output ./public/plan.xml]
+dotplan card [--date YYYY-MM-DD] [--theme green|amber|ice] [--handle "ssh user@host"] [--output ./recap.png]
+dotplan from-git [--since "24 hours ago"] [--all | --json] [--project "<name>"] [--fix] [-p]
 dotplan doctor [--json]
 dotplan completions <zsh|bash|fish>
 dotplan mcp                              # stdio JSON-RPC 2.0 MCP server
@@ -98,7 +100,8 @@ ssh -T -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p 2222 127.0
 - `src/tui_editor.rs` — Local `ratatui` interactive daily `.plan` studio (`d`/`t`/`f`/`n`, `Space`, `*`/`+`/`-`, `J`/`K` reorder, `F`/`Z` fold, `1`/`o`/`T` filter, `/` search, `z` zen/stream mode, live auto-reload, `e`, `x`, `u`, `c`, `p`, `P` push).
 - `src/config.rs` — `~/.config/dotplan/config.toml` & upward `.dotplan.toml` resolution, loading, saving, and undo snapshots.
 - `src/plan.rs` — Plain-text `plan.txt` parser, lossless editor, filter helpers, JSON/RSS model, and unit tests.
-- `src/git.rs` — Thin wrapper around system `git` (`add`, `commit`, `push`, and `doctor` health inspection).
+- `src/card.rs` — Pure-Rust 16:9 (`1200×675`) CRT PNG recap card generator (`ab_glyph` + `png`, embedded SIL-OFL IBM Plex Mono).
+- `src/git.rs` — Thin wrapper around system `git` (`add`, `commit`, `push`, `from-git` log inspection, and `doctor` health inspection).
 - `src/completions.rs` — Dynamic shell completion scripts (`zsh`, `bash`, `fish`).
 - `src/mcp.rs` — Built-in zero-dependency stdio MCP server (`dotplan mcp`).
 - `src/server/mod.rs` — `russh` read-only PQ-SSH server, solo & multi-user `.plans/` `PlanStore`, background poller, connection limits.
