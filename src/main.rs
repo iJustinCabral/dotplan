@@ -13,15 +13,15 @@ use chrono::{Duration as ChronoDuration, Local};
 use clap::{Args, Parser, Subcommand};
 use completions::{render_completion_script, ShellKind};
 use config::{
-    absolutize, default_config_path, discover_local_config, expand_tilde, Config, UndoSnapshot,
-    DEFAULT_COMMIT_PREFIX,
+    absolutize, default_config_path, default_plan_path, discover_local_config, expand_tilde,
+    write_file_atomic, Config, UndoSnapshot, DEFAULT_COMMIT_PREFIX,
 };
 use dialoguer::{Input, MultiSelect, Select};
 use plan::{
-    active_project, add_entry_for_project, amend_entry, carry_todos_to_today, filter_log_sections,
-    list_projects, parse_document, parse_open_todos, remove_entry_at_line, rename_project,
-    render_log_text, render_rss_feed, resolve_or_add_fix, resolve_todo_at_line, scaffold_plan,
-    update_project, EntryKind,
+    active_project, add_entry_for_project, amend_entry, build_context_brief, carry_todos_to_today,
+    filter_log_sections, list_projects, parse_document, parse_open_todos, remove_entry_at_line,
+    rename_project, render_context_brief, render_log_text, render_rss_feed, resolve_or_add_fix,
+    resolve_todo_at_line, scaffold_plan, update_project, EntryKind,
 };
 use serde::Serialize;
 use std::fs;
@@ -93,6 +93,10 @@ enum Commands {
     /// Print a compact summary of the active project, last update, and open `- ` items
     #[command(alias = "s")]
     Status(StatusArgs),
+
+    /// Print a token-efficient session handoff brief (for fresh AI agents or daily catch-up)
+    #[command(alias = "ctx")]
+    Context(ContextArgs),
 
     /// Filter recent date blocks (useful for weekly standups and changelogs)
     #[command(alias = "l")]
@@ -259,6 +263,21 @@ struct ProjectArgs {
 #[derive(Debug, Args)]
 struct StatusArgs {
     /// Output structured JSON summary
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct ContextArgs {
+    /// Include recent log entries & decisions from the last N days
+    #[arg(long, short = 'd', default_value_t = 7)]
+    days: u32,
+
+    /// Optional project filter
+    #[arg(long, short = 'P')]
+    project: Option<String>,
+
+    /// Output structured JSON instead of a Markdown handoff brief
     #[arg(long)]
     json: bool,
 }
@@ -445,6 +464,7 @@ fn run() -> Result<()> {
                 Commands::Project(args) => cmd_project(&config_path, plan_override, args),
                 Commands::Edit => cmd_edit(&config_path, plan_override),
                 Commands::Status(args) => cmd_status(&config_path, plan_override, args),
+                Commands::Context(args) => cmd_context(&config_path, plan_override, args),
                 Commands::Log(args) => cmd_log(&config_path, plan_override, args),
                 Commands::Rss(args) => cmd_rss(&config_path, plan_override, args),
                 Commands::Card(args) => cmd_card(&config_path, plan_override, args),
@@ -546,15 +566,15 @@ fn cmd_init(
         let fallback = existing
             .as_ref()
             .map(|c| c.plan_path.clone())
-            .unwrap_or_else(|| PathBuf::from("plan.txt"));
+            .unwrap_or_else(default_plan_path);
         absolutize(&fallback)?
     } else {
         let default_str = existing
             .as_ref()
             .map(|c| c.plan_path.display().to_string())
-            .unwrap_or_else(|| "./plan.txt".to_string());
+            .unwrap_or_else(|| default_plan_path().display().to_string());
         let entered: String = Input::new()
-            .with_prompt("Path to plan.txt")
+            .with_prompt("Where should plan.txt live?")
             .default(default_str)
             .interact_text()
             .context("failed to read plan_path")?;
@@ -656,9 +676,11 @@ fn cmd_init(
         }
 
         let starter = scaffold_plan(&login, &name, project.as_deref(), &today_iso());
-        fs::write(&plan_path, starter)
+        write_file_atomic(&plan_path, &starter)
             .with_context(|| format!("failed to write starter plan at {}", plan_path.display()))?;
-        println!("Scaffolded starter plan at {}", plan_path.display());
+        println!("Your .plan file lives at: {}", plan_path.display());
+    } else {
+        println!("Using existing .plan file: {}", plan_path.display());
     }
 
     Ok(())
@@ -686,23 +708,13 @@ fn write_plan_with_undo(
         last_entry_line,
     };
     let _ = snapshot.save(config_path);
-    fs::write(plan_path, content)
+    write_file_atomic(plan_path, content)
         .with_context(|| format!("failed to write plan file at {}", plan_path.display()))
 }
 
 fn write_status_file(cfg: &Config, project_name: &str) -> Result<()> {
     if let Some(status_path) = &cfg.status_file {
-        if let Some(parent) = status_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent).with_context(|| {
-                    format!(
-                        "failed to create directory for status_file {}",
-                        parent.display()
-                    )
-                })?;
-            }
-        }
-        fs::write(status_path, format!("NOW: {}\n", project_name)).with_context(|| {
+        write_file_atomic(status_path, &format!("NOW: {}\n", project_name)).with_context(|| {
             format!("failed to write status file at {}", status_path.display())
         })?;
     }
@@ -1418,7 +1430,7 @@ fn cmd_rss(
                 })?;
             }
         }
-        fs::write(&expanded, xml)
+        write_file_atomic(&expanded, &xml)
             .with_context(|| format!("failed to write RSS feed to {}", expanded.display()))?;
         println!("Wrote RSS feed to {}", expanded.display());
     } else {
@@ -1821,7 +1833,7 @@ fn cmd_from_git(
     };
     let _ = snapshot.save(config_path);
 
-    fs::write(&cfg.plan_path, &updated)
+    write_file_atomic(&cfg.plan_path, &updated)
         .with_context(|| format!("failed to write plan file at {}", cfg.plan_path.display()))?;
 
     for line in &added {
@@ -1833,6 +1845,37 @@ fn cmd_from_git(
         println!("Pushed ({})", res.commit_message);
     }
 
+    Ok(())
+}
+
+fn cmd_context(
+    config_path: &Path,
+    plan_override: Option<PathBuf>,
+    args: ContextArgs,
+) -> Result<()> {
+    let cfg = load_effective_config(config_path, plan_override)?;
+    let content = read_plan(&cfg.plan_path)?;
+    let days = args.days.max(1);
+    let days_back = i64::from(days - 1);
+    let since_date = (Local::now().date_naive() - ChronoDuration::days(days_back))
+        .format("%Y-%m-%d")
+        .to_string();
+    let ctx = build_context_brief(&content, days, &since_date, args.project.as_deref());
+
+    if args.json {
+        let json = serde_json::to_string_pretty(&ctx)?;
+        println!("{json}");
+    } else {
+        print!("{}", render_context_brief(&ctx));
+        if let Ok(commits) = git::recent_commits(Path::new("."), None, 5, Some(&cfg.commit_prefix)) {
+            if !commits.is_empty() {
+                println!("\n## Recent Git Commits (cwd)");
+                for c in commits {
+                    println!("- [{}] {} {}", c.date, c.hash, c.subject);
+                }
+            }
+        }
+    }
     Ok(())
 }
 

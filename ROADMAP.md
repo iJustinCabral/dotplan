@@ -82,9 +82,17 @@ Living roadmap for upcoming releases, ideas, and open-source milestones.
 
 ---
 
-## Planned (`v1.0.0`) — Frozen Spec, Atomic Writes & Longevity
+## Shipped (`v0.8.0`) — Agent Memory Handoff, Atomic Writes & Windows Native Polish
 
-- [ ] **Atomic File Writes:** Write `plan.txt` via temp-file + atomic rename so concurrent CLI, TUI, and MCP writes can never corrupt or truncate the file.
+- [x] **1-Call Session Handoff (`dotplan context` + MCP `plan_context` + `dotplan://context` + `dotplan_briefing` prompt):** Token-efficient briefing returning active project, all open `- ` todos, recent Carmack `note` architectural decisions, and last `N` days of log so any fresh AI agent catches up in 1 call.
+- [x] **Atomic File Writes Everywhere:** `write_file_atomic` (sibling temp file + `sync_all()` + atomic rename) across all CLI, TUI, and MCP writes so concurrent agents and live workbench panels can never half-write or corrupt `plan.txt`.
+- [x] **Intuitive Default `.plan` Location:** `dotplan init` & first-run bare `dotplan` default to `Documents\dotplan\plan.txt` on Windows (and `~/plan.txt` on macOS/Linux) and print the exact path clearly.
+- [x] **Native Windows `.exe` Icon & Metadata:** Embedded multi-resolution obsidian/P1-green `>.` icon (`assets/dotplan.ico`) and version/product metadata in `dotplan.exe` via `build.rs` + `winresource`.
+
+---
+
+## Planned (`v1.0.0`) — Frozen Spec & Longevity
+
 - [ ] **Frozen `plan.txt` v1.0 Grammar Specification:** Formal backward-compatibility guarantee + golden parser test suite across all future versions.
 - [ ] **Submit to `homebrew-core`:** Plain `brew install dotplan` (eligible once repo crosses 75+ GitHub stars / ~30 days old).
 - [ ] **Multi-Arch Container Images on GHCR:** Automated `ghcr.io/<owner>/dotplan` Linux `amd64`/`arm64` images on every tag.

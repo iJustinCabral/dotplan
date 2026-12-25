@@ -1,5 +1,5 @@
 use crate::card::{render_plan_card_png, resolve_card_date, CardOptions, CardTheme};
-use crate::config::{Config, UndoSnapshot};
+use crate::config::{write_file_atomic, Config, UndoSnapshot};
 use crate::git;
 use crate::plan::{
     active_project, add_entry_for_project, carry_todos_to_today, edit_entry_at_line,
@@ -210,7 +210,7 @@ impl DailyTuiApp {
             last_entry_line,
         };
         let _ = snapshot.save(&self.config_path);
-        fs::write(&self.cfg.plan_path, &updated).with_context(|| {
+        write_file_atomic(&self.cfg.plan_path, &updated).with_context(|| {
             format!("failed to write plan file at {}", self.cfg.plan_path.display())
         })?;
         self.last_disk_stamp = file_stamp(&self.cfg.plan_path);
@@ -248,12 +248,7 @@ impl DailyTuiApp {
 
     fn write_status_file(&self, project_name: &str) -> Result<()> {
         if let Some(status_path) = &self.cfg.status_file {
-            if let Some(parent) = status_path.parent() {
-                if !parent.as_os_str().is_empty() {
-                    fs::create_dir_all(parent)?;
-                }
-            }
-            fs::write(status_path, format!("NOW: {project_name}\n"))?;
+            write_file_atomic(status_path, &format!("NOW: {project_name}\n"))?;
         }
         Ok(())
     }

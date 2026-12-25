@@ -1,8 +1,9 @@
-use crate::config::{Config, UndoSnapshot, DEFAULT_COMMIT_PREFIX};
+use crate::config::{write_file_atomic, Config, UndoSnapshot, DEFAULT_COMMIT_PREFIX};
 use crate::git;
 use crate::plan::{
-    active_project, add_entry_for_project, filter_log_sections, parse_document, parse_open_todos,
-    rename_project, render_log_text, resolve_or_add_fix, update_project, EntryKind,
+    active_project, add_entry_for_project, build_context_brief, filter_log_sections,
+    parse_document, parse_open_todos, rename_project, render_context_brief, render_log_text,
+    resolve_or_add_fix, update_project, EntryKind,
 };
 use anyhow::{anyhow, Context, Result};
 use chrono::{Duration as ChronoDuration, Local};
@@ -84,7 +85,8 @@ pub fn handle_mcp_message(
                     "protocolVersion": negotiated,
                     "capabilities": {
                         "tools": {},
-                        "resources": {}
+                        "resources": {},
+                        "prompts": {}
                     },
                     "serverInfo": {
                         "name": "dotplan",
@@ -109,11 +111,36 @@ pub fn handle_mcp_message(
                         "name": "dotplan status",
                         "description": "Active project, last updated date, and open `- ` items as JSON",
                         "mimeType": "application/json"
+                    },
+                    {
+                        "uri": "dotplan://context",
+                        "name": "dotplan session context",
+                        "description": "Token-efficient session handoff brief (active project, all open `- ` todos, recent notes/decisions, and 7-day log)",
+                        "mimeType": "text/markdown"
                     }
                 ]
             }),
         ),
         "resources/read" => match handle_resource_read(&params, config_path, plan_override) {
+            Ok(val) => json_rpc_result(req_id, val),
+            Err(err) => json_rpc_error(req_id, -32602, &format!("{err:#}")),
+        },
+        "prompts/list" => json_rpc_result(
+            req_id,
+            json!({
+                "prompts": [
+                    {
+                        "name": "dotplan_briefing",
+                        "description": "Catch up a fresh agent session on the user's current .plan state, open todos, and recent engineering decisions.",
+                        "arguments": [
+                            { "name": "days", "description": "Recent days to include (default: 7)", "required": false },
+                            { "name": "project", "description": "Optional project filter", "required": false }
+                        ]
+                    }
+                ]
+            }),
+        ),
+        "prompts/get" => match handle_prompt_get(&params, config_path, plan_override) {
             Ok(val) => json_rpc_result(req_id, val),
             Err(err) => json_rpc_error(req_id, -32602, &format!("{err:#}")),
         },
@@ -205,18 +232,13 @@ fn write_plan_with_undo(
         last_entry_line,
     };
     let _ = snapshot.save(config_path);
-    fs::write(plan_path, updated)
+    write_file_atomic(plan_path, updated)
         .with_context(|| format!("failed to write plan file at {}", plan_path.display()))
 }
 
 fn write_status_file(cfg: &Config, project_name: &str) -> Result<()> {
     if let Some(status_path) = &cfg.status_file {
-        if let Some(parent) = status_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)?;
-            }
-        }
-        fs::write(status_path, format!("NOW: {}\n", project_name))?;
+        write_file_atomic(status_path, &format!("NOW: {}\n", project_name))?;
     }
     Ok(())
 }
@@ -252,8 +274,67 @@ fn handle_resource_read(
                 }]
             }))
         }
+        "dotplan://context" => {
+            let since_date = (Local::now().date_naive() - ChronoDuration::days(6))
+                .format("%Y-%m-%d")
+                .to_string();
+            let ctx = build_context_brief(&content, 7, &since_date, None);
+            Ok(json!({
+                "contents": [{
+                    "uri": uri,
+                    "mimeType": "text/markdown",
+                    "text": render_context_brief(&ctx)
+                }]
+            }))
+        }
         _ => Err(anyhow!("unknown resource URI: {uri}")),
     }
+}
+
+fn handle_prompt_get(
+    params: &Value,
+    config_path: &Path,
+    plan_override: Option<&Path>,
+) -> Result<Value> {
+    let name = params
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("missing required `name` parameter"))?;
+    if name != "dotplan_briefing" {
+        return Err(anyhow!("unknown prompt: {name}"));
+    }
+    let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+    let days = args
+        .get("days")
+        .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+        .unwrap_or(7)
+        .clamp(1, 3650) as u32;
+    let project = args.get("project").and_then(Value::as_str);
+
+    let cfg = load_cfg(config_path, plan_override)?;
+    let content = fs::read_to_string(&cfg.plan_path)
+        .with_context(|| format!("failed to read plan at {}", cfg.plan_path.display()))?;
+    let days_back = i64::from(days.max(1) - 1);
+    let since_date = (Local::now().date_naive() - ChronoDuration::days(days_back))
+        .format("%Y-%m-%d")
+        .to_string();
+    let ctx = build_context_brief(&content, days, &since_date, project);
+    let brief = render_context_brief(&ctx);
+
+    Ok(json!({
+        "description": "Current .plan session handoff briefing",
+        "messages": [
+            {
+                "role": "user",
+                "content": {
+                    "type": "text",
+                    "text": format!(
+                        "Here is my current dotplan session handoff. Review where we are, highlight open priorities, and keep plan.txt synced via dotplan MCP as we work:\n\n{brief}"
+                    )
+                }
+            }
+        ]
+    }))
 }
 
 fn build_status_json(content: &str) -> Result<String> {
@@ -289,6 +370,26 @@ fn call_tool(
     let today = Local::now().format("%Y-%m-%d").to_string();
 
     match name {
+        "plan_context" => {
+            let content = fs::read_to_string(&cfg.plan_path)?;
+            let days = args
+                .get("days")
+                .and_then(Value::as_u64)
+                .unwrap_or(7)
+                .clamp(1, 3650) as u32;
+            let project = args.get("project").and_then(Value::as_str);
+            let as_json = args.get("json").and_then(Value::as_bool).unwrap_or(false);
+            let days_back = i64::from(days.max(1) - 1);
+            let since_date = (Local::now().date_naive() - ChronoDuration::days(days_back))
+                .format("%Y-%m-%d")
+                .to_string();
+            let ctx = build_context_brief(&content, days, &since_date, project);
+            if as_json {
+                Ok(serde_json::to_string_pretty(&ctx)?)
+            } else {
+                Ok(render_context_brief(&ctx))
+            }
+        }
         "plan_status" => {
             let content = fs::read_to_string(&cfg.plan_path)?;
             build_status_json(&content)
@@ -448,6 +549,19 @@ fn required_nonempty_str<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
 
 fn tool_definitions() -> Value {
     json!([
+        {
+            "name": "plan_context",
+            "description": "One-call session handoff brief: returns active project, all open `- ` todos, recent prose notes/decisions, and the last N days of log so a fresh agent catches up immediately.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "days": { "type": "integer", "minimum": 1, "default": 7, "description": "Number of recent days to include in the handoff log." },
+                    "project": { "type": "string", "description": "Optional project filter." },
+                    "json": { "type": "boolean", "default": false, "description": "Return structured JSON instead of Markdown brief." }
+                },
+                "additionalProperties": false
+            }
+        },
         {
             "name": "plan_status",
             "description": "Return active project, known projects, last updated date, and open `- ` todos from plan.txt as JSON.",
@@ -617,5 +731,35 @@ mod tests {
         let read_res = handle_mcp_message(read_req, &cfg_path, Some(&plan_path)).unwrap();
         let text = read_res["result"]["contents"][0]["text"].as_str().unwrap();
         assert!(text.contains("+ Add MCP server — shipped in v0.4"));
+
+        // 6. One-call plan_context tool + dotplan://context resource + dotplan_briefing prompt
+        let ctx_req = r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"plan_context","arguments":{"days":7}}}"#;
+        let ctx_res = handle_mcp_message(ctx_req, &cfg_path, Some(&plan_path)).unwrap();
+        assert_eq!(ctx_res["result"]["isError"], false);
+        let ctx_text = ctx_res["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(ctx_text.contains("# .plan Session Handoff"));
+        assert!(ctx_text.contains("Add MCP server"));
+
+        let res_ctx = handle_mcp_message(
+            r#"{"jsonrpc":"2.0","id":8,"method":"resources/read","params":{"uri":"dotplan://context"}}"#,
+            &cfg_path,
+            Some(&plan_path),
+        )
+        .unwrap();
+        assert!(res_ctx["result"]["contents"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("# .plan Session Handoff"));
+
+        let prompt_res = handle_mcp_message(
+            r#"{"jsonrpc":"2.0","id":9,"method":"prompts/get","params":{"name":"dotplan_briefing","arguments":{"days":7}}}"#,
+            &cfg_path,
+            Some(&plan_path),
+        )
+        .unwrap();
+        assert!(prompt_res["result"]["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("dotplan session handoff"));
     }
 }

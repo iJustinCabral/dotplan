@@ -56,6 +56,44 @@ pub struct PlanDocument {
     pub sections: Vec<PlanSection>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OpenTodoSummary {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub date: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RecentNote {
+    pub date: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PlanContext {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub login: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_project: Option<String>,
+    pub projects: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updated: Option<String>,
+    pub days: u32,
+    pub since_date: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_filter: Option<String>,
+    pub open_count: usize,
+    pub open_todos: Vec<OpenTodoSummary>,
+    pub recent_notes: Vec<RecentNote>,
+    pub recent_sections: Vec<PlanSection>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenTodo {
     pub line_index: usize,
@@ -915,6 +953,133 @@ pub fn render_log_text(sections: &[PlanSection]) -> String {
             out.push_str(&format!("{}{}\n", entry.kind.prefix(), entry.text));
         }
     }
+    out
+}
+
+/// Build a structured, token-efficient session handoff brief from `plan.txt` for AI agents
+/// and human catch-up (`dotplan context` / MCP `plan_context`).
+pub fn build_context_brief(
+    content: &str,
+    days: u32,
+    since_date: &str,
+    project_filter: Option<&str>,
+) -> PlanContext {
+    let doc = parse_document(content);
+    let proj_filter = project_filter
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let open_todos: Vec<OpenTodoSummary> = parse_open_todos(content)
+        .into_iter()
+        .filter(|t| {
+            if let Some(ref pf) = proj_filter {
+                let eff = t.project.as_deref().or(doc.project.as_deref());
+                eff.is_some_and(|p| p.eq_ignore_ascii_case(pf))
+            } else {
+                true
+            }
+        })
+        .map(|t| OpenTodoSummary {
+            date: t.date,
+            project: t.project,
+            text: t.text,
+        })
+        .collect();
+
+    let recent_sections = filter_log_sections(content, since_date, proj_filter.as_deref());
+
+    let mut recent_notes = Vec::new();
+    for sec in &recent_sections {
+        for entry in &sec.entries {
+            if entry.kind == EntryKind::Note {
+                recent_notes.push(RecentNote {
+                    date: sec.date.clone(),
+                    project: entry.project.clone(),
+                    text: entry.text.clone(),
+                });
+            }
+        }
+    }
+
+    let open_count = open_todos.len();
+    PlanContext {
+        login: doc.login,
+        name: doc.name,
+        active_project: doc.project,
+        projects: doc.projects,
+        updated: doc.updated,
+        days,
+        since_date: since_date.to_string(),
+        project_filter: proj_filter,
+        open_count,
+        open_todos,
+        recent_notes,
+        recent_sections,
+    }
+}
+
+/// Render a `PlanContext` into a crisp plain-text/Markdown session briefing for agents & humans.
+pub fn render_context_brief(ctx: &PlanContext) -> String {
+    let mut out = String::new();
+    out.push_str("# .plan Session Handoff\n");
+    if let Some(ref proj) = ctx.active_project {
+        out.push_str(&format!("Active Project: {proj}\n"));
+    }
+    if !ctx.projects.is_empty() {
+        out.push_str(&format!("Known Projects: {}\n", ctx.projects.join(", ")));
+    }
+    if let Some(ref upd) = ctx.updated {
+        out.push_str(&format!("Last Updated: {upd}\n"));
+    }
+    if let Some(ref pf) = ctx.project_filter {
+        out.push_str(&format!("Filter: project={pf}, "));
+    }
+    out.push_str(&format!(
+        "Window: last {} day{} (since {})\n",
+        ctx.days,
+        if ctx.days == 1 { "" } else { "s" },
+        ctx.since_date
+    ));
+
+    out.push_str(&format!("\n## Open Items (- ) [{}]\n", ctx.open_count));
+    if ctx.open_todos.is_empty() {
+        out.push_str("(none)\n");
+    } else {
+        for todo in &ctx.open_todos {
+            let mut meta = Vec::new();
+            if let Some(ref d) = todo.date {
+                meta.push(format!("[{d}]"));
+            }
+            if let Some(ref p) = todo.project {
+                meta.push(format!("(# {p})"));
+            }
+            if meta.is_empty() {
+                out.push_str(&format!("- {}\n", todo.text));
+            } else {
+                out.push_str(&format!("- {} {}\n", meta.join(" "), todo.text));
+            }
+        }
+    }
+
+    if !ctx.recent_notes.is_empty() {
+        out.push_str("\n## Recent Notes & Decisions\n");
+        for note in &ctx.recent_notes {
+            if let Some(ref p) = note.project {
+                out.push_str(&format!("- [{}] (# {}) {}\n", note.date, p, note.text));
+            } else {
+                out.push_str(&format!("- [{}] {}\n", note.date, note.text));
+            }
+        }
+    }
+
+    out.push_str(&format!("\n## Recent Log (since {})\n", ctx.since_date));
+    if ctx.recent_sections.is_empty() {
+        out.push_str("(no entries in this window)\n");
+    } else {
+        out.push_str(&render_log_text(&ctx.recent_sections));
+    }
+
     out
 }
 
@@ -1919,5 +2084,36 @@ Plan:
             move_entry_at_line(&moved_up, new_idx, 1, "2026-12-18").unwrap();
         assert_eq!(back_idx, entries[3].line_index);
         assert!(moved_down.contains("- First todo\n- Second todo\n"));
+    }
+
+    #[test]
+    fn builds_and_renders_agent_context_handoff_brief() {
+        let sample = "\
+Login: justin                          Name: Justin
+Project: AI Workbench
+Updated: 2026-12-25
+
+Plan:
+[2026-12-25]
+# AI Workbench
+* Brought up Pi 5 bench with overhead cam and 3 foot pedals
+- Build first hardware project live on stream
+Keeping plan.txt in Git beats Notion for instant agent catch-up.
+
+[2026-12-10]
+- Carry older pi5 thermal test
+";
+        let ctx = build_context_brief(sample, 7, "2026-12-19", None);
+        assert_eq!(ctx.active_project.as_deref(), Some("AI Workbench"));
+        assert_eq!(ctx.open_count, 2);
+        assert_eq!(ctx.recent_notes.len(), 1);
+        assert_eq!(ctx.recent_sections.len(), 1);
+
+        let brief = render_context_brief(&ctx);
+        assert!(brief.contains("Active Project: AI Workbench"));
+        assert!(brief.contains("Open Items (- ) [2]"));
+        assert!(brief.contains("Carry older pi5 thermal test"));
+        assert!(brief.contains("Recent Notes & Decisions"));
+        assert!(brief.contains("beats Notion"));
     }
 }

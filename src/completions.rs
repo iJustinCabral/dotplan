@@ -51,6 +51,8 @@ _dotplan() {
     'edit:Open plan.txt in $EDITOR'
     'status:Show active project, last update, and open (- ) items'
     's:Alias for status'
+    'context:Print a token-efficient session handoff brief for agents & catch-up'
+    'ctx:Alias for context'
     'log:Filter recent date blocks for standups or changelogs'
     'l:Alias for log'
     'rss:Export plan.txt as an RSS 2.0 XML feed'
@@ -109,7 +111,7 @@ _dotplan() {
             '(-p --push)'{-p,--push}'[Commit and push plan.txt via git]' \
             '1:project:_dotplan_projects'
           ;;
-        log|l)
+        log|l|context|ctx)
           _arguments \
             '(-d --days)'{-d,--days}'[Days to include]:days:' \
             '(-P --project)'{-P,--project}'[Filter by project]:project:_dotplan_projects' \
@@ -160,7 +162,7 @@ _dotplan() {
   prev="${COMP_WORDS[COMP_CWORD-1]}"
   cmd="${COMP_WORDS[1]}"
 
-  local commands="init done d todo t fix f note n amend undo carry drop project p edit status s log l rss card from-git show push doctor completions mcp serve"
+  local commands="init done d todo t fix f note n amend undo carry drop project p edit status s context ctx log l rss card from-git show push doctor completions mcp serve"
 
   if [[ $COMP_CWORD -eq 1 ]]; then
     COMPREPLY=( $(compgen -W "$commands" -- "$cur") )
@@ -191,7 +193,7 @@ _dotplan() {
         COMPREPLY=( $(compgen -W "$(_dotplan_projects)" -- "$cur") )
       fi
       ;;
-    log|l)
+    log|l|context|ctx)
       COMPREPLY=( $(compgen -W "-d --days -P --project --json" -- "$cur") )
       ;;
     card)
@@ -219,7 +221,7 @@ const FISH_COMPLETION: &str = r#"function __dotplan_projects
   dotplan project --list 2>/dev/null | string replace -r '^(\* |  )' '' | string match -v '(no projects defined)'
 end
 
-set -l cmds init done d todo t fix f note n amend undo carry drop project p edit status s log l rss card from-git show push doctor completions mcp serve
+set -l cmds init done d todo t fix f note n amend undo carry drop project p edit status s context ctx log l rss card from-git show push doctor completions mcp serve
 
 complete -c dotplan -f
 complete -c dotplan -n "not __fish_seen_subcommand_from $cmds" -a "init" -d "Initialize config.toml and plan.txt"
@@ -234,6 +236,7 @@ complete -c dotplan -n "not __fish_seen_subcommand_from $cmds" -a "drop" -d "Rem
 complete -c dotplan -n "not __fish_seen_subcommand_from $cmds" -a "project p" -d "Switch, list, or rename projects"
 complete -c dotplan -n "not __fish_seen_subcommand_from $cmds" -a "edit" -d "Open plan.txt in \$EDITOR"
 complete -c dotplan -n "not __fish_seen_subcommand_from $cmds" -a "status s" -d "Show active project & open items"
+complete -c dotplan -n "not __fish_seen_subcommand_from $cmds" -a "context ctx" -d "Print session handoff brief for agents"
 complete -c dotplan -n "not __fish_seen_subcommand_from $cmds" -a "log l" -d "Filter recent date blocks"
 complete -c dotplan -n "not __fish_seen_subcommand_from $cmds" -a "rss" -d "Export RSS 2.0 XML feed"
 complete -c dotplan -n "not __fish_seen_subcommand_from $cmds" -a "card" -d "Export 16:9 CRT recap card PNG"

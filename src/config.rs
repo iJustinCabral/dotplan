@@ -1,11 +1,73 @@
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_COMMIT_PREFIX: &str = "plan:";
 pub const LOCAL_CONFIG_FILENAME: &str = ".dotplan.toml";
 const UNDO_SNAPSHOT_FILENAME: &str = ".dotplan-undo.json";
+static ATOMIC_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Atomically write UTF-8 text to `path` via a sibling temp file + `sync_all()` + rename.
+/// Guarantees concurrent CLI, TUI, and MCP agent writers can never leave a half-written file.
+pub fn write_file_atomic(path: &Path, content: &str) -> Result<()> {
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    fs::create_dir_all(parent)
+        .with_context(|| format!("failed to create parent directory {}", parent.display()))?;
+
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("dotplan");
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = ATOMIC_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{file_name}.tmp-{pid}-{nanos}-{seq}"));
+
+    let write_res = (|| -> Result<()> {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .with_context(|| format!("failed to create temp file {}", tmp_path.display()))?;
+        f.write_all(content.as_bytes())
+            .with_context(|| format!("failed to write temp file {}", tmp_path.display()))?;
+        f.sync_all()
+            .with_context(|| format!("failed to flush temp file {}", tmp_path.display()))?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        #[cfg(windows)]
+        {
+            // On Windows, if another process briefly held a read handle, retry once after removing target.
+            if path.exists() {
+                let _ = fs::remove_file(path);
+                if fs::rename(&tmp_path, path).is_ok() {
+                    return Ok(());
+                }
+            }
+        }
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err).with_context(|| format!("failed to atomically replace {}", path.display()));
+    }
+
+    Ok(())
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct UndoSnapshot {
@@ -31,16 +93,9 @@ impl UndoSnapshot {
 
     pub fn save(&self, config_path: &Path) -> Result<()> {
         let path = Self::path_for_config(config_path);
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent).with_context(|| {
-                    format!("failed to create undo snapshot directory {}", parent.display())
-                })?;
-            }
-        }
         let json = serde_json::to_string_pretty(self)
             .context("failed to serialize undo snapshot")?;
-        fs::write(&path, json)
+        write_file_atomic(&path, &json)
             .with_context(|| format!("failed to write undo snapshot to {}", path.display()))?;
         Ok(())
     }
@@ -101,27 +156,51 @@ impl Config {
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent).with_context(|| {
-                    format!("failed to create config directory {}", parent.display())
-                })?;
-            }
-        }
-
         let rendered = toml::to_string_pretty(self).context("failed to serialize config")?;
-        fs::write(path, rendered)
+        write_file_atomic(path, &rendered)
             .with_context(|| format!("failed to write config to {}", path.display()))?;
         Ok(())
     }
 }
 
-/// Resolve the default config path: `$XDG_CONFIG_HOME/dotplan/config.toml` if set,
-/// otherwise `~/.config/dotplan/config.toml`.
+/// Intuitive default location for `plan.txt` when the user does not specify `--plan-path`:
+/// - Windows: `Documents\dotplan\plan.txt` (easy to find in File Explorer)
+/// - macOS / Linux: `~/plan.txt`
+pub fn default_plan_path() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(docs) = dirs::document_dir() {
+            return docs.join("dotplan").join("plan.txt");
+        }
+        if let Some(home) = dirs::home_dir() {
+            return home.join("dotplan").join("plan.txt");
+        }
+        PathBuf::from("plan.txt")
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(home) = dirs::home_dir() {
+            return home.join("plan.txt");
+        }
+        PathBuf::from("plan.txt")
+    }
+}
+
+/// Resolve the default config path:
+/// - `$XDG_CONFIG_HOME/dotplan/config.toml` if set
+/// - Windows: `%APPDATA%\dotplan\config.toml` (falling back to `~/.config/dotplan/config.toml`)
+/// - macOS / Linux: `~/.config/dotplan/config.toml`
 pub fn default_config_path() -> Result<PathBuf> {
     if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
         if !xdg.trim().is_empty() {
             return Ok(PathBuf::from(xdg).join("dotplan").join("config.toml"));
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        if let Some(cfg_dir) = dirs::config_dir() {
+            return Ok(cfg_dir.join("dotplan").join("config.toml"));
         }
     }
 
@@ -157,7 +236,7 @@ fn resolve_config_relative(config_path: &Path, raw: &Path) -> PathBuf {
     expanded
 }
 
-/// Expand a leading `~` or `~/` using the current user's home directory.
+/// Expand a leading `~`, `~/`, or `~\` using the current user's home directory.
 pub fn expand_tilde(path: &Path) -> PathBuf {
     let Some(raw) = path.to_str() else {
         return path.to_path_buf();
@@ -167,7 +246,7 @@ pub fn expand_tilde(path: &Path) -> PathBuf {
         if let Some(home) = dirs::home_dir() {
             return home;
         }
-    } else if let Some(rest) = raw.strip_prefix("~/") {
+    } else if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
         if let Some(home) = dirs::home_dir() {
             return home.join(rest);
         }
@@ -219,5 +298,19 @@ mod tests {
         assert_eq!(loaded.plan_path, PathBuf::from("/tmp/plan.txt"));
         assert_eq!(loaded.status_file, None);
         assert_eq!(loaded.commit_prefix, "plan:");
+    }
+
+    #[test]
+    fn atomic_write_replaces_file_cleanly_with_no_leftover_temps() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("plan.txt");
+        write_file_atomic(&path, "v1\n").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "v1\n");
+
+        write_file_atomic(&path, "v2\n").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "v2\n");
+
+        let entries: Vec<_> = fs::read_dir(dir.path()).unwrap().collect();
+        assert_eq!(entries.len(), 1);
     }
 }

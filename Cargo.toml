@@ -1,6 +1,6 @@
 [package]
 name = "dotplan"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2021"
 rust-version = "1.89"
 description = "Low-friction CLI and read-only SSH server for Carmack-style plain-text .plan files"
@@ -43,6 +43,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [dev-dependencies]
 tempfile = "3.15"
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
 
 [package.metadata.binstall]
 pkg-url = "{ repo }/releases/download/v{ version }/dotplan-{ target-os }-{ target-arch }.tar.gz"

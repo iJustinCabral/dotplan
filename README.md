@@ -104,8 +104,9 @@ dotplan done "Shipped v0.4 ergonomics" --project dotplan -p
 # Open plan.txt in $EDITOR (fallback: vi)
 dotplan edit
 
-# Quick summary, recent standup log, RSS 2.0 feed, 16:9 PNG recap card, Git import, and diagnostics
+# Quick summary, 1-call agent handoff brief, standup log, RSS 2.0, 16:9 PNG card, Git import, and diagnostics
 dotplan status [--json]
+dotplan context [--days 7] [--project dotplan] [--json]
 dotplan log --days 7 [--project dotplan] [--json]
 dotplan rss --link https://example.com/plan.txt --output ./public/plan.xml
 dotplan card [--theme green|amber|ice] [--handle "ssh you@plan.dotplan.sh"] [-o recap.png]
@@ -147,7 +148,7 @@ dotplan completions fish | source
 }
 ```
 
-Exposed MCP tools: `plan_status`, `plan_show`, `plan_log`, `plan_done`, `plan_todo`, `plan_fix`, `plan_note`, `plan_project`, `plan_push`. Exposed resources: `dotplan://plan.txt` and `dotplan://status`.
+Exposed MCP tools: `plan_context` (1-call session handoff brief), `plan_status`, `plan_show`, `plan_log`, `plan_done`, `plan_todo`, `plan_fix`, `plan_note`, `plan_project`, `plan_push`. Exposed resources: `dotplan://plan.txt`, `dotplan://status`, `dotplan://context`. Exposed prompt: `dotplan_briefing`.
 
 ### Global Overrides & Repo-Local `.dotplan.toml`
 

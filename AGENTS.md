@@ -53,6 +53,7 @@ dotplan project "<project name>"         # alias: p
 dotplan project --rename "<new title>" [--from "<old title>"]
 dotplan project --list
 dotplan status [--json]                  # alias: s
+dotplan context [--days 7] [--project "<name>"] [--json]  # alias: ctx (1-call agent handoff brief)
 dotplan log --days 7 [--project "<name>"] [--json]  # alias: l
 dotplan rss --link "https://example.com/plan.txt" [--output ./public/plan.xml]
 dotplan card [--date YYYY-MM-DD] [--theme green|amber|ice] [--handle "ssh user@host"] [--output ./recap.png]
