@@ -91,6 +91,16 @@ Living roadmap for upcoming releases, ideas, and open-source milestones.
 
 ---
 
+## Shipped (`v0.9.0`) — Event-Driven Multi-Agent Watch (`dotplan watch`)
+
+- [x] **`dotplan watch` (Multi-Agent Wakeup & Event Stream):** Poll a single `plan.txt` or a shared `.plans/` folder (`justin.txt`, `claude.txt`, `grok.txt`) and emit exact structured JSON diffs whenever new `*` / `+` / `-` / `note` entries arrive.
+- [x] **Targeted `@mention` Routing (`--mention @claude`):** Filter events by `@tag` and entry kind (`--on todo|done|fix|note|any`) so each agent only wakes on notes meant for it and stays asleep otherwise.
+- [x] **Composable Triggers (`--webhook <url>`, `--exec "<cmd>"`, `--json`):** POST JSON payloads to local/remote webhooks, invoke local commands with `DOTPLAN_EVENT_*` env vars + JSON on stdin, or stream NDJSON to stdout.
+- [x] **Cross-Platform CI Hardening:** Pin `macos-15` in `release.yml` for reliable macOS + Homebrew tap updates alongside Linux and Windows.
+- [x] **Website Positioning Sync (`dotplan.sh`):** Spotlight `dotplan` as a zero-DB, Git-backed Notion replacement for shared multi-agent memory (`plan_context`, atomic writes, `.plans/`, `dotplan watch`) with a live `2026 Multi-Agent` archive example.
+
+---
+
 ## Planned (`v1.0.0`) — Frozen Spec & Longevity
 
 - [ ] **Frozen `plan.txt` v1.0 Grammar Specification:** Formal backward-compatibility guarantee + golden parser test suite across all future versions.

@@ -63,6 +63,7 @@ _dotplan() {
     'doctor:Verify config, plan.txt health, and git remote readiness'
     'completions:Generate shell completion scripts (zsh, bash, fish)'
     'mcp:Run built-in local MCP server over stdio'
+    'watch:Watch plan.txt or .plans/ and fire webhooks or commands on new entries'
     'serve:Start read-only post-quantum SSH server'
   )
 
@@ -143,6 +144,17 @@ _dotplan() {
         completions)
           _arguments '1:shell:(zsh bash fish)'
           ;;
+        watch)
+          _arguments \
+            '--source[File or .plans/ dir to watch]:path:_files' \
+            '--on[Entry kind filter]:kind:(any done fix todo note)' \
+            '(-m --mention)'{-m,--mention}'[Filter by @mention tag]:mention:' \
+            '--webhook[POST matching JSON events to URL]:url:' \
+            '--exec[Run command on matching events]:cmd:' \
+            '--poll-ms[Poll interval in ms]:ms:' \
+            '--json[Emit NDJSON to stdout]' \
+            '--emit-existing[Emit existing matching entries on startup]'
+          ;;
       esac
       ;;
   esac
@@ -162,7 +174,7 @@ _dotplan() {
   prev="${COMP_WORDS[COMP_CWORD-1]}"
   cmd="${COMP_WORDS[1]}"
 
-  local commands="init done d todo t fix f note n amend undo carry drop project p edit status s context ctx log l rss card from-git show push doctor completions mcp serve"
+  local commands="init done d todo t fix f note n amend undo carry drop project p edit status s context ctx log l rss card from-git show push doctor completions mcp watch serve"
 
   if [[ $COMP_CWORD -eq 1 ]]; then
     COMPREPLY=( $(compgen -W "$commands" -- "$cur") )
@@ -208,6 +220,9 @@ _dotplan() {
     completions)
       COMPREPLY=( $(compgen -W "zsh bash fish" -- "$cur") )
       ;;
+    watch)
+      COMPREPLY=( $(compgen -W "--source --on -m --mention --webhook --exec --poll-ms --json --emit-existing" -- "$cur") )
+      ;;
     serve)
       COMPREPLY=( $(compgen -W "--listen --source --default-user --poll-secs --host-key --idle-timeout-secs --max-connections" -- "$cur") )
       ;;
@@ -221,7 +236,7 @@ const FISH_COMPLETION: &str = r#"function __dotplan_projects
   dotplan project --list 2>/dev/null | string replace -r '^(\* |  )' '' | string match -v '(no projects defined)'
 end
 
-set -l cmds init done d todo t fix f note n amend undo carry drop project p edit status s context ctx log l rss card from-git show push doctor completions mcp serve
+set -l cmds init done d todo t fix f note n amend undo carry drop project p edit status s context ctx log l rss card from-git show push doctor completions mcp watch serve
 
 complete -c dotplan -f
 complete -c dotplan -n "not __fish_seen_subcommand_from $cmds" -a "init" -d "Initialize config.toml and plan.txt"
@@ -246,6 +261,7 @@ complete -c dotplan -n "not __fish_seen_subcommand_from $cmds" -a "push" -d "Git
 complete -c dotplan -n "not __fish_seen_subcommand_from $cmds" -a "doctor" -d "Check config, plan.txt, and git"
 complete -c dotplan -n "not __fish_seen_subcommand_from $cmds" -a "completions" -d "Generate shell completions"
 complete -c dotplan -n "not __fish_seen_subcommand_from $cmds" -a "mcp" -d "Run local stdio MCP server"
+complete -c dotplan -n "not __fish_seen_subcommand_from $cmds" -a "watch" -d "Watch plan.txt or .plans/ and fire hooks"
 complete -c dotplan -n "not __fish_seen_subcommand_from $cmds" -a "serve" -d "Start read-only PQ-SSH server"
 
 complete -c dotplan -n "__fish_seen_subcommand_from done d todo t fix f note n carry drop log l" -s P -l project -xa "(__dotplan_projects)" -d "Target project"

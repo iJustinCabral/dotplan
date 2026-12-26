@@ -150,6 +150,18 @@ dotplan completions fish | source
 
 Exposed MCP tools: `plan_context` (1-call session handoff brief), `plan_status`, `plan_show`, `plan_log`, `plan_done`, `plan_todo`, `plan_fix`, `plan_note`, `plan_project`, `plan_push`. Exposed resources: `dotplan://plan.txt`, `dotplan://status`, `dotplan://context`. Exposed prompt: `dotplan_briefing`.
 
+### Event-Driven Multi-Agent Loops (`dotplan watch`)
+
+Point multiple agents (Claude, Gemini, Codex, Grok, Antigravity) at one `plan.txt` or a shared `.plans/` folder (`justin.txt`, `claude.txt`, `grok.txt`). Use `dotplan watch` to wake an agent via webhook or local command **only** when a matching entry lands:
+
+```bash
+# Wake a local bot webhook whenever a new `- ` todo mentions @claude
+dotplan watch --source ./.plans/ --on todo --mention @claude --webhook http://127.0.0.1:8787/hook
+
+# Or execute a local command (receives JSON on stdin + DOTPLAN_EVENT_* env vars)
+dotplan watch --on todo --mention @codex --exec 'echo "Task: $DOTPLAN_EVENT_TEXT"'
+```
+
 ### Global Overrides & Repo-Local `.dotplan.toml`
 
 Every CLI command checks `--config <path>` (`DOTPLAN_CONFIG`), then walks upward from your current directory for a repo-local `.dotplan.toml`, then falls back to `~/.config/dotplan/config.toml`. You can also override `plan.txt` directly with `--plan-path <path>` (`DOTPLAN_PLAN_PATH`).

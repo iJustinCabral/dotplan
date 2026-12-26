@@ -6,6 +6,7 @@ mod mcp;
 mod plan;
 mod server;
 mod tui_editor;
+mod watch;
 
 use anyhow::{anyhow, Context, Result};
 use card::{render_plan_card_png, resolve_card_date, CardOptions, CardTheme};
@@ -126,6 +127,9 @@ enum Commands {
 
     /// Run built-in local Model Context Protocol (MCP) server over stdio
     Mcp,
+
+    /// Watch plan.txt or a .plans/ folder for new entries and trigger webhooks, commands, or NDJSON
+    Watch(watch::WatchArgs),
 
     /// Start the read-only SSH server serving plan.txt
     Serve(server::ServeArgs),
@@ -424,6 +428,7 @@ fn run() -> Result<()> {
             tui_editor::run_daily_tui(&config_path, cfg)
         }
         Some(Commands::Serve(args)) => cmd_serve(cli.config.as_deref(), plan_override, args),
+        Some(Commands::Watch(args)) => cmd_watch(cli.config.as_deref(), plan_override, args),
         Some(Commands::Completions(args)) => {
             print!("{}", render_completion_script(args.shell));
             Ok(())
@@ -475,7 +480,7 @@ fn run() -> Result<()> {
                 }
                 Commands::Doctor(args) => cmd_doctor(&config_path, plan_override, args),
                 Commands::Mcp => mcp::run_mcp(&config_path, plan_override),
-                Commands::Serve(_) | Commands::Completions(_) => unreachable!(),
+                Commands::Serve(_) | Commands::Watch(_) | Commands::Completions(_) => unreachable!(),
             }
         }
     }
@@ -1877,6 +1882,29 @@ fn cmd_context(
         }
     }
     Ok(())
+}
+
+fn cmd_watch(
+    explicit_config: Option<&Path>,
+    plan_override: Option<PathBuf>,
+    args: watch::WatchArgs,
+) -> Result<()> {
+    let source = match &args.source {
+        Some(p) => expand_tilde(p),
+        None => {
+            let config_path = resolve_config_path(explicit_config)
+                .context("no --source provided and could not resolve config path")?;
+            let cfg = load_effective_config(&config_path, plan_override)
+                .context("no --source provided and could not load plan_path from config")?;
+            cfg.plan_path
+        }
+    };
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("failed to initialize tokio runtime")?;
+    rt.block_on(watch::run_watch(args, source))
 }
 
 fn cmd_serve(

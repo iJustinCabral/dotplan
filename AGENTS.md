@@ -61,6 +61,7 @@ dotplan from-git [--since "24 hours ago"] [--all | --json] [--project "<name>"] 
 dotplan doctor [--json]
 dotplan completions <zsh|bash|fish>
 dotplan mcp                              # stdio JSON-RPC 2.0 MCP server
+dotplan watch [--source ./plan.txt|.plans/] [--on todo|any] [--mention @claude] [--webhook <url>] [--exec "<cmd>"] [--json]
 dotplan show --json
 dotplan push
 ```
@@ -104,6 +105,7 @@ ssh -T -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p 2222 127.0
 - `src/card.rs` — Pure-Rust 16:9 (`1200×675`) CRT PNG recap card generator (`ab_glyph` + `png`, embedded SIL-OFL IBM Plex Mono).
 - `src/git.rs` — Thin wrapper around system `git` (`add`, `commit`, `push`, `from-git` log inspection, and `doctor` health inspection).
 - `src/completions.rs` — Dynamic shell completion scripts (`zsh`, `bash`, `fish`).
-- `src/mcp.rs` — Built-in zero-dependency stdio MCP server (`dotplan mcp`).
+- `src/mcp.rs` — Built-in zero-dependency stdio MCP server (`dotplan mcp`, including `plan_context` + `dotplan_briefing`).
+- `src/watch.rs` — Cross-platform `dotplan watch` event differ for single `plan.txt` or `.plans/` multi-agent folders (`--mention`, `--on`, `--webhook`, `--exec`, NDJSON).
 - `src/server/mod.rs` — `russh` read-only PQ-SSH server, solo & multi-user `.plans/` `PlanStore`, background poller, connection limits.
 - `src/server/tui.rs` — `ratatui` interactive scrollable viewer with `/` search, `a`/`o`/`p` filters, and `Tab` multi-user view switching.
