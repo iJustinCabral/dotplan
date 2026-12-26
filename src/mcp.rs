@@ -1,4 +1,4 @@
-use crate::config::{write_file_atomic, Config, UndoSnapshot, DEFAULT_COMMIT_PREFIX};
+use crate::config::{write_file_atomic, Config, PlanLock, UndoSnapshot, DEFAULT_COMMIT_PREFIX};
 use crate::git;
 use crate::plan::{
     active_project, add_entry_for_project, build_context_brief, filter_log_sections,
@@ -211,6 +211,8 @@ fn load_cfg(config_path: &Path, plan_override: Option<&Path>) -> Result<Config> 
                     plan_path: p.to_path_buf(),
                     status_file: None,
                     commit_prefix: DEFAULT_COMMIT_PREFIX.to_string(),
+                    card_handle: None,
+                    card_theme: None,
                 })
             } else {
                 Err(err)
@@ -432,6 +434,7 @@ fn call_tool(
             let project = args.get("project").and_then(Value::as_str);
             let push = args.get("push").and_then(Value::as_bool).unwrap_or(false);
 
+            let _lock = PlanLock::acquire(&cfg.plan_path)?;
             let existing = fs::read_to_string(&cfg.plan_path)?;
             let updated = add_entry_for_project(&existing, kind, msg, &today, project);
             let entry_line = format!("{}{}", kind.prefix(), msg);
@@ -442,6 +445,7 @@ fn call_tool(
                 &updated,
                 Some(entry_line.clone()),
             )?;
+            drop(_lock);
 
             if push {
                 let res = git::push_plan(&cfg.plan_path, &cfg.commit_prefix, &today, None)?;
@@ -455,6 +459,7 @@ fn call_tool(
             let project = args.get("project").and_then(Value::as_str);
             let push = args.get("push").and_then(Value::as_bool).unwrap_or(false);
 
+            let _lock = PlanLock::acquire(&cfg.plan_path)?;
             let existing = fs::read_to_string(&cfg.plan_path)?;
             let updated = resolve_or_add_fix(&existing, msg, &today, project);
             let entry_line = format!("+ {msg}");
@@ -465,6 +470,7 @@ fn call_tool(
                 &updated,
                 Some(entry_line.clone()),
             )?;
+            drop(_lock);
 
             if push {
                 let res = git::push_plan(&cfg.plan_path, &cfg.commit_prefix, &today, None)?;
@@ -474,6 +480,7 @@ fn call_tool(
             }
         }
         "plan_project" => {
+            let _lock = PlanLock::acquire(&cfg.plan_path)?;
             let existing = fs::read_to_string(&cfg.plan_path)?;
             let push = args.get("push").and_then(Value::as_bool).unwrap_or(false);
 

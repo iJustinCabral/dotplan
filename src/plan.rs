@@ -2116,4 +2116,28 @@ Keeping plan.txt in Git beats Notion for instant agent catch-up.
         assert!(brief.contains("Recent Notes & Decisions"));
         assert!(brief.contains("beats Notion"));
     }
+
+    #[test]
+    fn golden_edge_cases_crlf_unicode_bom_and_messy_hand_edits() {
+        // 1. Windows CRLF preservation across edits
+        let crlf_plan = "Login: winuser\r\nProject: WinBuild\r\nUpdated: 2026-12-20\r\n\r\nPlan:\r\n[2026-12-20]\r\n- Wire Windows icon 🚀\r\n";
+        let updated = add_entry_for_project(crlf_plan, EntryKind::Done, "Embedded >. ICO", "2026-12-20", None);
+        assert!(updated.contains("\r\n"), "CRLF line endings must be preserved");
+        assert!(!updated.replace("\r\n", "").contains('\n'));
+        assert!(updated.contains("* Embedded >. ICO\r\n- Wire Windows icon 🚀\r\n"));
+
+        // 2. Empty file degrades cleanly without panicking
+        let empty_doc = parse_document("");
+        assert!(empty_doc.sections.is_empty());
+        assert!(parse_open_todos("").is_empty());
+        assert!(parse_indexed_entries("").is_empty());
+
+        // 3. UTF-8 BOM + Unicode entries parse cleanly
+        let bom_plan = "\u{feff}Login: alice\nProject: Café\nUpdated: 2026-12-26\n\nPlan:\n[2026-12-26]\n* Shipped 日本語 & emoji 🎯\n- Verify café parser\n";
+        let doc = parse_document(bom_plan);
+        assert_eq!(doc.project.as_deref(), Some("Café"));
+        assert_eq!(doc.sections.len(), 1);
+        assert_eq!(doc.sections[0].entries.len(), 2);
+        assert_eq!(parse_open_todos(bom_plan).len(), 1);
+    }
 }

@@ -1,5 +1,5 @@
 use crate::card::{render_plan_card_png, resolve_card_date, CardOptions, CardTheme};
-use crate::config::{write_file_atomic, Config, UndoSnapshot};
+use crate::config::{write_file_atomic, Config, PlanLock, UndoSnapshot};
 use crate::git;
 use crate::plan::{
     active_project, add_entry_for_project, carry_todos_to_today, edit_entry_at_line,
@@ -77,6 +77,10 @@ enum EditorMode {
         purpose: InputPurpose,
         buffer: String,
         cursor: usize, // char index
+    },
+    ProjectPicker {
+        projects: Vec<String>,
+        selected: usize, // `projects.len()` = "+ New project..."
     },
     Help,
 }
@@ -204,6 +208,7 @@ impl DailyTuiApp {
     }
 
     fn persist_update(&mut self, updated: String, last_entry_line: Option<String>) -> Result<()> {
+        let _lock = PlanLock::acquire(&self.cfg.plan_path)?;
         let snapshot = UndoSnapshot {
             plan_path: self.cfg.plan_path.clone(),
             previous_content: self.content.clone(),
@@ -330,6 +335,40 @@ impl DailyTuiApp {
                 }
                 _ => {}
             },
+            EditorMode::ProjectPicker {
+                projects,
+                mut selected,
+            } => {
+                let total = projects.len() + 1; // last row = "+ New project..."
+                match key.code {
+                    KeyCode::Esc | KeyCode::Char('q') => {
+                        self.mode = EditorMode::Normal;
+                        self.set_status(StatusTone::Info, "Project unchanged.");
+                    }
+                    KeyCode::Char('j') | KeyCode::Down => {
+                        selected = (selected + 1) % total;
+                        self.mode = EditorMode::ProjectPicker { projects, selected };
+                    }
+                    KeyCode::Char('k') | KeyCode::Up => {
+                        selected = if selected == 0 { total - 1 } else { selected - 1 };
+                        self.mode = EditorMode::ProjectPicker { projects, selected };
+                    }
+                    KeyCode::Char('n') => {
+                        self.open_input(InputPurpose::SwitchProject, String::new());
+                    }
+                    KeyCode::Enter | KeyCode::Char(' ') => {
+                        if let Some(chosen) = projects.get(selected).cloned() {
+                            self.mode = EditorMode::Normal;
+                            self.switch_to_project(&chosen);
+                        } else {
+                            self.open_input(InputPurpose::SwitchProject, String::new());
+                        }
+                    }
+                    _ => {
+                        self.mode = EditorMode::ProjectPicker { projects, selected };
+                    }
+                }
+            }
             EditorMode::Input {
                 purpose,
                 mut buffer,
@@ -618,8 +657,7 @@ impl DailyTuiApp {
                 self.action_cycle_project();
             }
             KeyCode::Char('p') => {
-                let initial = active_project(&self.content).unwrap_or_default();
-                self.open_input(InputPurpose::SwitchProject, initial);
+                self.open_project_picker();
             }
             KeyCode::Char('P') => {
                 self.action_git_push();
@@ -717,14 +755,7 @@ impl DailyTuiApp {
                     self.set_status(StatusTone::Info, "Project unchanged.");
                     return;
                 }
-                let updated = update_project(&self.content, trimmed, &today);
-                match self.persist_update(updated, None) {
-                    Ok(()) => {
-                        let _ = self.write_status_file(trimmed);
-                        self.set_status(StatusTone::Ok, format!("Active project: {trimmed}"));
-                    }
-                    Err(err) => self.set_status(StatusTone::Err, format!("Error: {err:#}")),
-                }
+                self.switch_to_project(trimmed);
             }
             InputPurpose::Search => {
                 self.search_query = trimmed.to_string();
@@ -1019,6 +1050,32 @@ impl DailyTuiApp {
         }
     }
 
+    fn open_project_picker(&mut self) {
+        let projects = list_projects(&self.content);
+        if projects.is_empty() {
+            self.open_input(InputPurpose::SwitchProject, String::new());
+            return;
+        }
+        let active = active_project(&self.content);
+        let selected = active
+            .as_deref()
+            .and_then(|a| projects.iter().position(|p| p.eq_ignore_ascii_case(a)))
+            .unwrap_or(0);
+        self.mode = EditorMode::ProjectPicker { projects, selected };
+    }
+
+    fn switch_to_project(&mut self, name: &str) {
+        let today = self.today();
+        let updated = update_project(&self.content, name, &today);
+        match self.persist_update(updated, None) {
+            Ok(()) => {
+                let _ = self.write_status_file(name);
+                self.set_status(StatusTone::Ok, format!("Active project: {name}"));
+            }
+            Err(err) => self.set_status(StatusTone::Err, format!("Error: {err:#}")),
+        }
+    }
+
     fn action_cycle_project(&mut self) {
         let projects = list_projects(&self.content);
         if projects.len() <= 1 {
@@ -1054,11 +1111,17 @@ impl DailyTuiApp {
             .unwrap_or_else(|| self.today());
         let filename = format!("dotplan-{date}.png");
         let out_path = PathBuf::from(&filename);
+        let theme = self
+            .cfg
+            .card_theme
+            .as_deref()
+            .and_then(CardTheme::from_config_str)
+            .unwrap_or(CardTheme::Green);
         let opts = CardOptions {
             date: Some(date.clone()),
             project: None,
-            theme: CardTheme::Green,
-            handle: None,
+            theme,
+            handle: self.cfg.card_handle.clone(),
             crt: true,
         };
         match render_plan_card_png(&self.content, &opts, &out_path) {
@@ -1325,6 +1388,13 @@ impl DailyTuiApp {
 
         if self.mode == EditorMode::Help {
             render_help_modal(frame, area);
+        } else if let EditorMode::ProjectPicker {
+            ref projects,
+            selected,
+        } = self.mode
+        {
+            let active = active_project(&self.content);
+            render_project_picker_modal(frame, area, projects, active.as_deref(), selected);
         }
     }
 }
@@ -1645,6 +1715,92 @@ fn render_help_modal(frame: &mut ratatui::Frame<'_>, area: Rect) {
     frame.render_widget(Paragraph::new(lines).block(block), rect);
 }
 
+fn render_project_picker_modal(
+    frame: &mut ratatui::Frame<'_>,
+    area: Rect,
+    projects: &[String],
+    active: Option<&str>,
+    selected: usize,
+) {
+    let total_rows = projects.len() + 1;
+    let popup_w = area.width.saturating_sub(2).clamp(32, 54);
+    let popup_h = area
+        .height
+        .saturating_sub(2)
+        .clamp(6, (total_rows as u16 + 4).min(18));
+    let x = area.x + area.width.saturating_sub(popup_w) / 2;
+    let y = area.y + area.height.saturating_sub(popup_h) / 2;
+    let rect = Rect::new(x, y, popup_w, popup_h);
+
+    let mut lines: Vec<Line<'static>> = Vec::with_capacity(total_rows + 2);
+    for (idx, proj) in projects.iter().enumerate() {
+        let is_sel = idx == selected;
+        let is_active = active.is_some_and(|a| a.eq_ignore_ascii_case(proj));
+        let mut line = Line::from(vec![
+            Span::styled(
+                if is_sel { " ▸ " } else { "   " },
+                Style::default()
+                    .fg(Color::Green)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                if is_active { "* " } else { "  " },
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(proj.clone()),
+        ]);
+        if is_sel {
+            line = line.patch_style(
+                Style::default()
+                    .bg(Color::DarkGray)
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD),
+            );
+        }
+        lines.push(line);
+    }
+
+    let is_new_sel = selected == projects.len();
+    let mut new_line = Line::from(vec![
+        Span::styled(
+            if is_new_sel { " ▸ " } else { "   " },
+            Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            "+ New project...",
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ]);
+    if is_new_sel {
+        new_line = new_line.patch_style(
+            Style::default()
+                .bg(Color::DarkGray)
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        );
+    }
+    lines.push(new_line);
+    lines.push(Line::raw(""));
+    lines.push(Line::from(Span::styled(
+        "  j/k select · Enter switch · n new · Esc cancel",
+        Style::default().fg(Color::DarkGray),
+    )));
+
+    let block = Block::default()
+        .title(" Switch Project (p) ")
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Cyan));
+
+    frame.render_widget(Clear, rect);
+    frame.render_widget(Paragraph::new(lines).block(block), rect);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1677,6 +1833,8 @@ mod tests {
             plan_path: plan_path.clone(),
             status_file: None,
             commit_prefix: DEFAULT_COMMIT_PREFIX.to_string(),
+            card_handle: None,
+            card_theme: None,
         };
         let mut app = DailyTuiApp::load(&cfg_path, cfg).unwrap();
 
@@ -1738,6 +1896,8 @@ mod tests {
             plan_path: plan_path.clone(),
             status_file: None,
             commit_prefix: DEFAULT_COMMIT_PREFIX.to_string(),
+            card_handle: None,
+            card_theme: None,
         };
         let mut app = DailyTuiApp::load(&cfg_path, cfg).unwrap();
 
@@ -1781,5 +1941,45 @@ mod tests {
         fs::write(&plan_path, external).unwrap();
         assert!(app.check_disk_reload_now());
         assert!(app.content.contains("* Logged by MCP agent"));
+    }
+
+    #[test]
+    fn daily_tui_interactive_project_picker_switches_and_creates_without_typos() {
+        let dir = tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        let plan_path = dir.path().join("plan.txt");
+        let today = Local::now().format("%Y-%m-%d").to_string();
+        fs::write(
+            &plan_path,
+            format!(
+                "Login: alice\nProject: oss\nUpdated: {today}\n\nPlan:\n[{today}]\n# oss\n* Benchmark run\n\n# Just Vibes\n* Shipped dotplan\n"
+            ),
+        )
+        .unwrap();
+
+        let cfg = Config {
+            plan_path: plan_path.clone(),
+            status_file: None,
+            commit_prefix: DEFAULT_COMMIT_PREFIX.to_string(),
+            card_handle: None,
+            card_theme: None,
+        };
+        let mut app = DailyTuiApp::load(&cfg_path, cfg).unwrap();
+
+        // Press `p` -> opens ProjectPicker modal pre-selected on `oss`
+        app.handle_key(press(KeyCode::Char('p')));
+        assert!(matches!(app.mode, EditorMode::ProjectPicker { selected: 0, .. }));
+
+        // Move down (`j`) to `Just Vibes` and press Enter -> switches cleanly!
+        app.handle_key(press(KeyCode::Char('j')));
+        app.handle_key(press(KeyCode::Enter));
+        assert_eq!(app.mode, EditorMode::Normal);
+        assert_eq!(active_project(&app.content).as_deref(), Some("Just Vibes"));
+
+        // Press `p` then `n` -> jumps straight into new project input prompt
+        app.handle_key(press(KeyCode::Char('p')));
+        app.handle_key(press(KeyCode::Char('n')));
+        type_text(&mut app, "AI Workbench");
+        assert_eq!(active_project(&app.content).as_deref(), Some("AI Workbench"));
     }
 }

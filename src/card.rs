@@ -47,6 +47,15 @@ struct Palette {
 }
 
 impl CardTheme {
+    pub fn from_config_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "green" | "p1" => Some(CardTheme::Green),
+            "amber" | "p3" => Some(CardTheme::Amber),
+            "ice" | "cyan" | "p4" => Some(CardTheme::Ice),
+            _ => None,
+        }
+    }
+
     fn palette(self) -> Palette {
         match self {
             CardTheme::Green => Palette {

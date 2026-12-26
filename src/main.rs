@@ -15,7 +15,7 @@ use clap::{Args, Parser, Subcommand};
 use completions::{render_completion_script, ShellKind};
 use config::{
     absolutize, default_config_path, default_plan_path, discover_local_config, expand_tilde,
-    write_file_atomic, Config, UndoSnapshot, DEFAULT_COMMIT_PREFIX,
+    write_file_atomic, Config, PlanLock, UndoSnapshot, DEFAULT_COMMIT_PREFIX,
 };
 use dialoguer::{Input, MultiSelect, Select};
 use plan::{
@@ -330,9 +330,9 @@ struct CardArgs {
     #[arg(short = 'P', long)]
     project: Option<String>,
 
-    /// CRT phosphor color theme (green, amber, or ice)
-    #[arg(long, value_enum, default_value_t = CardTheme::Green)]
-    theme: CardTheme,
+    /// CRT phosphor color theme (green, amber, or ice; defaults to config card_theme or green)
+    #[arg(long, value_enum)]
+    theme: Option<CardTheme>,
 
     /// Footer SSH handle / URL stamp (e.g. "ssh justin@plan.bytescience.org")
     #[arg(long)]
@@ -530,6 +530,8 @@ fn load_effective_config(config_path: &Path, plan_override: Option<PathBuf>) -> 
                     plan_path,
                     status_file: None,
                     commit_prefix: DEFAULT_COMMIT_PREFIX.to_string(),
+                    card_handle: None,
+                    card_theme: None,
                 })
             } else {
                 Err(err)
@@ -633,6 +635,8 @@ fn cmd_init(
         plan_path: plan_path.clone(),
         status_file,
         commit_prefix,
+        card_handle: existing.as_ref().and_then(|c| c.card_handle.clone()),
+        card_theme: existing.as_ref().and_then(|c| c.card_theme.clone()),
     };
     cfg.save(config_path)?;
     println!("Wrote config to {}", config_path.display());
@@ -737,6 +741,7 @@ fn cmd_add_entry(
     let trimmed = resolve_message_input(message)?;
 
     let cfg = load_effective_config(config_path, plan_override)?;
+    let _lock = PlanLock::acquire(&cfg.plan_path)?;
     let existing = read_plan(&cfg.plan_path)?;
     let today = today_iso();
     let updated = add_entry_for_project(&existing, kind, &trimmed, &today, target_project);
@@ -748,6 +753,7 @@ fn cmd_add_entry(
         &updated,
         Some(entry_line.clone()),
     )?;
+    drop(_lock);
 
     println!("{entry_line}");
 
@@ -766,6 +772,7 @@ fn cmd_amend(
 ) -> Result<()> {
     let trimmed = resolve_message_input(&args.message)?;
     let cfg = load_effective_config(config_path, plan_override)?;
+    let _lock = PlanLock::acquire(&cfg.plan_path)?;
     let existing = read_plan(&cfg.plan_path)?;
     let today = today_iso();
 
@@ -784,6 +791,7 @@ fn cmd_amend(
         &updated,
         Some(new_line.clone()),
     )?;
+    drop(_lock);
 
     println!("{new_line}");
 
@@ -809,6 +817,7 @@ fn cmd_undo(config_path: &Path, plan_override: Option<PathBuf>) -> Result<()> {
         ));
     }
 
+    let _lock = PlanLock::acquire(&cfg.plan_path)?;
     let current = read_plan(&cfg.plan_path)?;
     write_plan_with_undo(
         config_path,
@@ -817,6 +826,7 @@ fn cmd_undo(config_path: &Path, plan_override: Option<PathBuf>) -> Result<()> {
         &snapshot.previous_content,
         None,
     )?;
+    drop(_lock);
     println!("Restored {} to previous state", cfg.plan_path.display());
     Ok(())
 }
@@ -1709,11 +1719,15 @@ fn cmd_card(
         .map(|p| expand_tilde(&p))
         .unwrap_or_else(|| PathBuf::from(format!("dotplan-{resolved_date}.png")));
 
+    let resolved_theme = args
+        .theme
+        .or_else(|| cfg.card_theme.as_deref().and_then(CardTheme::from_config_str))
+        .unwrap_or(CardTheme::Green);
     let opts = CardOptions {
         date: args.date.or(Some(resolved_date)),
         project: args.project,
-        theme: args.theme,
-        handle: args.handle,
+        theme: resolved_theme,
+        handle: args.handle.or(cfg.card_handle),
         crt: !args.no_crt,
     };
 
@@ -1781,6 +1795,7 @@ fn cmd_from_git(
         return Ok(());
     }
 
+    let _lock = PlanLock::acquire(&cfg.plan_path)?;
     let content = fs::read_to_string(&cfg.plan_path).with_context(|| {
         format!(
             "failed to read plan file at {} (run `dotplan init` to create one)",

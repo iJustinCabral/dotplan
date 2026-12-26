@@ -61,7 +61,7 @@ dotplan
 - `e` / `Enter`: edit the selected line in place · `x`: drop · `u`: undo/redo · `c`: carry older `-` to today
 - `1` / `o` / `T`: filter `[ALL]` / `[OPEN]` / `[TODAY]` · `/` search (`]` / `[` next/prev)
 - `F` / `Z` (`Shift+Tab`): Org-mode fold current date or fold all older dates · `z`: Zen / Stream mode
-- `p` / `Tab`: switch/create project · `P` (`Shift+P`): `git commit` + `push` · `?`: help · `q`: quit
+- `p` / `Tab`: interactive project picker modal (`j`/`k` + `Enter`, `n` new) or 1-keystroke cycle · `C`: export 16:9 PNG card · `P`: `git commit` + `push` · `?`: help · `q`: quit
 - **Live auto-reload:** External updates (such as an AI agent logging via `dotplan mcp`) appear on screen automatically every ~500ms.
 - **First-run ready:** Running bare `dotplan` on a fresh machine walks through a quick 10-second setup and opens straight into the TUI.
 

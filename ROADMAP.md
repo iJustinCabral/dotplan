@@ -101,11 +101,20 @@ Living roadmap for upcoming releases, ideas, and open-source milestones.
 
 ---
 
-## Planned (`v1.0.0`) — Frozen Spec & Longevity
+## Shipped (`v0.9.1`) — 1.0 Release Candidate Polish & Hardening
 
-- [ ] **Frozen `plan.txt` v1.0 Grammar Specification:** Formal backward-compatibility guarantee + golden parser test suite across all future versions.
+- [x] **Interactive TUI Project Picker Modal (`p`):** Select existing projects with `j`/`k` + `Enter` (or press `n` / `+ New project...`) so switching projects never creates accidental typo duplicates.
+- [x] **Cross-Process Multi-Agent File Lock (`PlanLock`):** Sibling `.plan.txt.lock` lockfile with stale-lock recovery serializing concurrent CLI, TUI, and MCP read-modify-write cycles losslessly.
+- [x] **Frozen `plan.txt` v1.0 Grammar Specification (`SPEC.md`) + Golden Edge-Case Tests:** Formal compatibility contract plus CRLF, UTF-8 BOM, Unicode/emoji, and empty-file coverage.
+- [x] **Real Compiled-Binary E2E Test Suite (`tests/cli_e2e.rs`) + Cross-OS CI:** Spawns the compiled `dotplan` binary across CLI, PNG card, RSS, doctor, non-TTY fast-fail, and stdio MCP pipes on Linux, macOS, and Windows.
+- [x] **`config.toml` Card Defaults (`card_handle`, `card_theme`), `CHANGELOG.md` & GHCR Multi-Arch Docker Images:** Automated `ghcr.io/ijustincabral/dotplan` (`amd64`/`arm64`) publishing on every tagged release.
+
+---
+
+## Planned (`v1.0.0`) — Official 1.0 Cut & Ecosystem
+
+- [ ] **Dogfood `v0.9.1` live on stream & multi-machine workbench**, fix any tiny paper-cuts, and tag `v1.0.0`.
 - [ ] **Submit to `homebrew-core`:** Plain `brew install dotplan` (eligible once repo crosses 75+ GitHub stars / ~30 days old).
-- [ ] **Multi-Arch Container Images on GHCR:** Automated `ghcr.io/<owner>/dotplan` Linux `amd64`/`arm64` images on every tag.
 
 ---
 

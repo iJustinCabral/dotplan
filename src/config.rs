@@ -4,12 +4,79 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_COMMIT_PREFIX: &str = "plan:";
 pub const LOCAL_CONFIG_FILENAME: &str = ".dotplan.toml";
 const UNDO_SNAPSHOT_FILENAME: &str = ".dotplan-undo.json";
+const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+const STALE_LOCK_AGE: Duration = Duration::from_secs(30);
 static ATOMIC_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Cross-platform advisory lockfile (`<dir>/.<filename>.lock`) serializing concurrent
+/// read-modify-write updates from multiple CLI, TUI, and MCP agent processes.
+pub struct PlanLock {
+    lock_path: PathBuf,
+}
+
+impl PlanLock {
+    pub fn acquire(plan_path: &Path) -> Result<Self> {
+        let parent = match plan_path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create directory {}", parent.display()))?;
+
+        let file_name = plan_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("plan.txt");
+        let lock_path = parent.join(format!(".{file_name}.lock"));
+        let deadline = Instant::now() + LOCK_TIMEOUT;
+
+        loop {
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&lock_path)
+            {
+                Ok(mut f) => {
+                    let _ = writeln!(f, "pid={}", std::process::id());
+                    return Ok(Self { lock_path });
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if let Ok(meta) = fs::metadata(&lock_path) {
+                        if let Ok(modified) = meta.modified() {
+                            if modified.elapsed().unwrap_or_default() >= STALE_LOCK_AGE {
+                                let _ = fs::remove_file(&lock_path);
+                                continue;
+                            }
+                        }
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(anyhow!(
+                            "timed out waiting for lock {} (another dotplan process may be writing)",
+                            lock_path.display()
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                Err(err) => {
+                    return Err(err).with_context(|| {
+                        format!("failed to acquire lock {}", lock_path.display())
+                    });
+                }
+            }
+        }
+    }
+}
+
+impl Drop for PlanLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.lock_path);
+    }
+}
 
 /// Atomically write UTF-8 text to `path` via a sibling temp file + `sync_all()` + rename.
 /// Guarantees concurrent CLI, TUI, and MCP agent writers can never leave a half-written file.
@@ -128,6 +195,14 @@ pub struct Config {
     /// Default commit message prefix for `dotplan push`.
     #[serde(default = "default_commit_prefix")]
     pub commit_prefix: String,
+
+    /// Optional default SSH handle / footer stamp for `dotplan card` & TUI `C`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card_handle: Option<String>,
+
+    /// Optional default CRT phosphor theme (`green`, `amber`, `ice`) for `dotplan card` & TUI `C`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card_theme: Option<String>,
 }
 
 fn default_commit_prefix() -> String {
@@ -281,6 +356,8 @@ mod tests {
             plan_path: PathBuf::from("/tmp/site/public/plan.txt"),
             status_file: Some(PathBuf::from("/tmp/obs/status.txt")),
             commit_prefix: "plan:".to_string(),
+            card_handle: Some("ssh alice@plan.dotplan.sh".to_string()),
+            card_theme: Some("amber".to_string()),
         };
 
         cfg.save(&path).unwrap();
@@ -312,5 +389,33 @@ mod tests {
 
         let entries: Vec<_> = fs::read_dir(dir.path()).unwrap().collect();
         assert_eq!(entries.len(), 1);
+    }
+
+    #[test]
+    fn plan_lock_serializes_concurrent_writers_losslessly() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("plan.txt");
+        write_file_atomic(&path, "0\n").unwrap();
+
+        let mut handles = Vec::new();
+        for i in 0..8 {
+            let p = path.clone();
+            handles.push(std::thread::spawn(move || {
+                let _lock = PlanLock::acquire(&p).unwrap();
+                let mut cur = fs::read_to_string(&p).unwrap();
+                cur.push_str(&format!("writer-{i}\n"));
+                write_file_atomic(&p, &cur).unwrap();
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        let final_text = fs::read_to_string(&path).unwrap();
+        for i in 0..8 {
+            assert!(final_text.contains(&format!("writer-{i}\n")));
+        }
+        // Lockfile must be cleaned up on drop.
+        assert!(!dir.path().join(".plan.txt.lock").exists());
     }
 }
